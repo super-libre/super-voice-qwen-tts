@@ -48,7 +48,7 @@ impl Listener {
 
     /// Serve the named pipe `path`.
     ///
-    /// The backend runs in an AppContainer, where it can make no pipe of its
+    /// The backend runs in an `AppContainer`, where it can make no pipe of its
     /// own. The daemon creates the pipe, with an ACL for the user, `SYSTEM`
     /// and the container, and hands its first instance down: the instance's
     /// handle is in `SUPER_VOICE_BACKEND_PIPE_HANDLE`. The next instances
