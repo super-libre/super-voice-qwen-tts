@@ -15,7 +15,7 @@
     id = "app.super-voice.qwen-tts"
     source = "github.com/super-libre/super-voice-qwen-tts"
     name = "Qwen TTS"
-    version = "0.1.0"
+    version = "0.2.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-qwen-tts"
     product = "super-voice"
