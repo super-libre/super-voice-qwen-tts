@@ -158,6 +158,13 @@
     pedantic = "warn"
 
 
+# gemm-f16 0.19, under Burn's CPU backend, inlines Arm fp16 assembly that
+# assembles only once it is inlined into the functions that enable `fp16`.
+# Unoptimized, it is not, and an aarch64 Linux debug build (the CI's tests)
+# fails with "instruction requires: fullfp16". Release builds are unaffected.
+[profile.dev.package.gemm-f16]
+    opt-level = 1
+
 # The CubeCL and cubek the Burn fork's `wip/asr-combined` branch builds
 # against: each one's main plus the fork's branch (`wip/cubecl-coal-new`,
 # `wip/cubek-asr-combined`). A `[patch]` in Burn's own
