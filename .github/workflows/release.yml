@@ -108,6 +108,17 @@ jobs:
               image: "",
             }
 
+          # Windows, built natively with MSVC and plain cargo. Vulkan needs no
+          # SDK to build, and the loader ships with every GPU driver. No CUDA
+          # or ROCm build for Windows yet.
+          - {
+              os: windows-latest,
+              target: x86_64-pc-windows-msvc,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+            }
+
     steps:
       - uses: actions/checkout@v6
 
@@ -143,6 +154,7 @@ jobs:
       # `~/.cache/tracel` and unpacks to `~/.local/share/tracel`, then links
       # statically. `/tmp` is the container's own and dies with it.
       - name: Build
+        shell: bash
         run: |
           if [ -n "${{ matrix.image }}" ]; then
             build=cross
@@ -157,12 +169,20 @@ jobs:
 
       # `COPYFILE_DISABLE` stops macOS's bsdtar adding an AppleDouble `._`
       # entry for any file carrying extended attributes. GNU tar ignores it.
+      #
+      # A tarball on every platform, since the daemon unpacks only those. The
+      # Windows binary keeps its `.exe`, which the daemon looks for there.
       - name: Create tarball
+        shell: bash
         env:
           COPYFILE_DISABLE: "1"
         run: |
+          bin=super-voice-backend-qwen-tts
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin="$bin.exe"
+          fi
           tar -czf "qwen-${{ matrix.target }}-${{ matrix.suffix }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" super-voice-backend-qwen-tts
+            -C "target/${{ matrix.target }}/release" "$bin"
           ls -lh qwen-*.tar.gz
 
       - uses: actions/upload-artifact@v7

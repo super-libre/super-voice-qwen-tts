@@ -22,8 +22,9 @@ vendored from the `qwen3-tts` example of https://github.com/jorge-menjivar/burn
 (branch `qwen3-tts`, revision 9cd83cc49): the talker, the code predictor, the
 12 Hz codec encoder and decoder, and the ECAPA-TDNN speaker encoder (see the
 provenance note in `src/qwen3/mod.rs`). Burn itself is pinned to the same fork
-at revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch
-`wip/asr-combined`), which adds `burn-kquant`: the Q4_K and Q6_K blocks the
+at revision aa8ebc7edc454432fac08dfb1fe80890603800b6 (branch
+`wip/burn-kquant-windows`, `wip/asr-combined` plus a fix that lets the GGUF
+reader build on Windows), which adds `burn-kquant`: the Q4_K and Q6_K blocks the
 talker computes with, and the reader of llama.cpp GGUF files. Its quantizer
 and the Q4_K_M placement follow llama.cpp's (MIT, Copyright (c) 2023-2024 The
 ggml authors, https://github.com/ggml-org/llama.cpp). The CubeCL and cubek
