@@ -347,6 +347,46 @@ pub(crate) fn test_device() -> burn::prelude::Device {
     burn::prelude::Device::default()
 }
 
+/// The samples of a reference recording for the GGUF checks: `QWEN_TTS_TEST_REFERENCE`, a
+/// canonical 16-bit mono WAV at 24 kHz, or, without one, two seconds of a vowel-like tone.
+#[cfg(test)]
+pub(crate) fn test_reference() -> Vec<f32> {
+    let Ok(path) = std::env::var("QWEN_TTS_TEST_REFERENCE") else {
+        return (0..48_000_u16)
+            .map(|i| {
+                let t = f32::from(i) / 24_000.;
+                let pitch = 140. + 20. * (t * 3.).sin();
+                (1..8_u8)
+                    .map(|h| {
+                        (std::f32::consts::TAU * pitch * f32::from(h) * t).sin() / f32::from(h)
+                    })
+                    .sum::<f32>()
+                    * 0.1
+            })
+            .collect();
+    };
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    assert_eq!(
+        u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+        24_000,
+        "{path} is not at 24 kHz"
+    );
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &bytes[at..at + 4] == b"data" {
+            return bytes[at + 8..(at + 8 + len).min(bytes.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
+                .collect();
+        }
+        at += 8 + len + (len & 1);
+    }
+    panic!("{path} has no data chunk");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

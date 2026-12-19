@@ -1253,15 +1253,21 @@ impl SpeechTokenizer {
     }
 
     /// Loads the decoder from the `mmproj` of a checkpoint published as GGUF files, see
-    /// [`crate::qwen3::gguf`]. A GGUF has no encoder this reads.
+    /// [`crate::qwen3::gguf`], and the encoder as well when `with_encoder`, which only a Base
+    /// checkpoint's `mmproj` holds.
     pub fn load_gguf(
         cfg: &SpeechTokenizerConfig,
         source: &Arc<crate::qwen3::gguf::GgufCheckpoint>,
         device: &Device,
+        with_encoder: bool,
     ) -> Result<Self, String> {
         let (model, result) = device.memory_persistent_allocations((), |()| {
-            let mut model = SpeechTokenizerModel::init(cfg, device, false)?;
-            let (tensors, _) = remapper(cfg)?.remap(source.decoder_tensors());
+            let mut model = SpeechTokenizerModel::init(cfg, device, with_encoder)?;
+            let mut tensors = source.decoder_tensors();
+            if with_encoder {
+                tensors.extend(source.encoder_tensors());
+            }
+            let (tensors, _) = remapper(cfg)?.remap(tensors);
             let result = model.apply(
                 tensors,
                 None,

@@ -2031,8 +2031,7 @@ mod tests {
         .unwrap();
         let files = crate::qwen3::gguf::files_in(&gg).unwrap();
         let source = Arc::new(
-            crate::qwen3::gguf::GgufCheckpoint::open(&files, &config, &codec.decoder_config, &read)
-                .unwrap(),
+            crate::qwen3::gguf::GgufCheckpoint::open(&files, &config, &codec, &read).unwrap(),
         );
         let from_gguf = Qwen3Tts::load_gguf(&config, &source, dtype, &device, &read).unwrap();
 
@@ -2069,5 +2068,32 @@ mod tests {
         // mapped wrongly would be as far as the rows themselves, about 1.4.
         eprintln!("text rows: relative error {relative:.4}");
         assert!(relative < 0.12, "the text rows are {relative} apart");
+
+        // A Base checkpoint's speaker encoder: the bf16 weights of the safetensors, so the
+        // same embedding of a reference recording (`QWEN_TTS_TEST_REFERENCE`).
+        if from_st.has_speaker_encoder() {
+            assert!(from_gguf.has_speaker_encoder());
+            let pcm = crate::qwen3::test_reference();
+            let embed = |tts: &Qwen3Tts| {
+                tts.speaker_embedding(&pcm)
+                    .unwrap()
+                    .into_data()
+                    .convert::<f32>()
+                    .try_into_vec::<f32>()
+                    .unwrap()
+            };
+            let (a, b) = (embed(&from_st), embed(&from_gguf));
+            let dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let cosine = dot / (norm(&a) * norm(&b));
+            let diff: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+            eprintln!(
+                "speaker embedding: cosine {cosine:.6}, relative error {:.2e}",
+                norm(&diff) / norm(&a)
+            );
+            assert!(
+                cosine > 0.9999,
+                "the speaker embeddings' cosine is {cosine}"
+            );
+        }
     }
 }

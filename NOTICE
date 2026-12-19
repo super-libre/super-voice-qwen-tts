@@ -58,8 +58,11 @@ made with llama.cpp at commit b8d32bd4fb5af838843a6616776b9a44dc3ac0b3:
 predictor and the codec's decoder), and `llama-quantize` made the talker's
 Q4_K_M. At that commit the converter stops on checkpoints without a speaker
 encoder, so a small fix of ours to `conversion/qwen3tts.py` writes only the
-generation side for them. `src/qwen3/gguf.rs` reads the files in that layout
-and undoes the converter's changes to the tensors.
+generation side for them. The Base models' GGUF files were made the same way
+with unmodified llama.cpp at commit 9f7ebbcb92adac5dda02cd4ed6d92e3d796f4567,
+whose converter also writes the speech tokenizer's encoder that cloning needs.
+`src/qwen3/gguf.rs` reads the files in that layout and undoes the converter's
+changes to the tensors.
 
 
 ## Fetched at runtime, not redistributed here
@@ -73,13 +76,14 @@ its release archives.
     `Qwen3-TTS-12Hz-1.7B-VoiceDesign`, `Qwen3-TTS-12Hz-0.6B-Base` and
     `Qwen3-TTS-12Hz-1.7B-Base`, each with the Qwen3-TTS-Tokenizer-12Hz codec —
     from https://huggingface.co/Qwen. Apache-2.0. Copyright Alibaba Cloud, Qwen
-    team. Their configuration files come from Qwen's repositories, and the Base
-    models' weights as Qwen's safetensors.
-  * The CustomVoice and VoiceDesign weights as the GGUF conversions described
-    under llama.cpp, published by Super Libre under the same license:
+    team. Their configuration files come from Qwen's repositories.
+  * Their weights as the GGUF conversions described under llama.cpp,
+    published by Super Libre under the same license:
     https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF,
-    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF and
-    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF.
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF,
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF,
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-Base-GGUF and
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF.
     Apache-2.0, as the original models; converted and quantized, and not made
     by or affiliated with the Qwen team.
   * The `tokenizer.json` of https://huggingface.co/Qwen/Qwen3-0.6B, Apache-2.0.

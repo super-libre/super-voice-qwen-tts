@@ -34,9 +34,17 @@
 //! - the codec's `SnakeBeta` activations are written as `exp(alpha)` and
 //!   `1 / (exp(beta) + 1e-9)`, which are turned back into `alpha` and `beta`.
 //!
-//! The `mmproj` of a Base checkpoint also holds the speaker encoder, and of the
-//! codec's encoder only what a recent converter writes; neither is read here
-//! yet, so a Base checkpoint is refused as a GGUF.
+//!
+//! A Base checkpoint clones voices, so its `mmproj` also has to hold the
+//! speaker encoder (`a.conv1d.0`, `a.blk.N.*`, `a.conv_out`, `a.asp_*`,
+//! `mm.a.fc`, the names llama.cpp gives it, in bf16) and the codec's encoder,
+//! which turns a reference recording into codes (`a.seanet.*`,
+//! `a.downsample.conv`, `a.gen.enc.*`: the SEANet stack, the downsampling
+//! convolution, the transformer and the quantizer's input projections and
+//! codebooks). llama.cpp's converter writes the codec's encoder since about
+//! 2026-12 only; a Base `mmproj` without it, such as ggml-org's, is refused.
+//! Its convolutions are f32 and its codebooks are divided out, as the
+//! decoder's; its transformer's matrices are f16.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +55,9 @@ use burn_kquant::gguf::{Dense, GgmlType, Gguf, RowOrder, TensorInfo, dequantize}
 use burn_store::burn_pack::Error as PackError;
 use burn_store::{StoreTensor, bridge};
 
-use crate::qwen3::config::{Config, DecoderConfig};
+use crate::qwen3::config::{
+    Config, DecoderConfig, EncoderConfig, SpeakerEncoderConfig, SpeechTokenizerConfig,
+};
 use crate::qwen3::kquant::BlockSource;
 use crate::qwen3::quantization::{Precision, quantize};
 
@@ -382,6 +392,174 @@ fn decoder_entries(cfg: &DecoderConfig, rest: usize) -> Vec<Entry> {
     entries
 }
 
+/// Every tensor of a Base checkpoint's speaker encoder, for `cfg`, under the names of its
+/// `model.safetensors` (before [`crate::qwen3::model`]'s remapping): the first TDNN block, the
+/// SE-Res2Net blocks, the feature aggregation, the attentive pooling and the projection.
+fn speaker_encoder_entries(cfg: &SpeakerEncoderConfig) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut conv = |name: String, gguf: String| {
+        for suffix in ["weight", "bias"] {
+            entries.push(Entry::new(
+                format!("speaker_encoder.{name}.{suffix}"),
+                format!("{gguf}.{suffix}"),
+                Part::Whole,
+            ));
+        }
+    };
+    let n = cfg.enc_channels.len();
+    conv("blocks.0.conv".into(), "a.conv1d.0".into());
+    for block in 1..n.saturating_sub(1) {
+        let name = |t: &str| format!("blocks.{block}.{t}");
+        let gguf = |t: &str| format!("a.blk.{block}.{t}");
+        conv(name("tdnn1.conv"), gguf("conv_pw1"));
+        conv(name("tdnn2.conv"), gguf("conv_pw2"));
+        conv(name("se_block.conv1"), gguf("se_conv1"));
+        conv(name("se_block.conv2"), gguf("se_conv2"));
+        for branch in 0..cfg.enc_res2net_scale.saturating_sub(1) {
+            conv(
+                name(&format!("res2net_block.blocks.{branch}.conv")),
+                gguf(&format!("res2.{branch}")),
+            );
+        }
+    }
+    conv("mfa.conv".into(), "a.conv_out".into());
+    conv("asp.tdnn.conv".into(), "a.asp_tdnn".into());
+    conv("asp.conv".into(), "a.asp_attn".into());
+    conv("fc".into(), "mm.a.fc".into());
+    entries
+}
+
+/// Every tensor of the codec's encoder, for `cfg`, under the names of
+/// `speech_tokenizer/model.safetensors`. `rest` is the number of acoustic codebooks the file
+/// holds, the ones after the semantic one.
+///
+/// The SEANet stack is one `nn.Sequential` in the checkpoint, one residual unit, an ELU and a
+/// strided convolution per stage between a first and a last convolution, which is all the
+/// converter writes (`a.seanet.blk.N.res_conv1`, `res_conv2` and `scale_conv`).
+fn encoder_entries(cfg: &EncoderConfig, rest: usize) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut both = |name: String, gguf: String| {
+        for suffix in ["weight", "bias"] {
+            entries.push(Entry::new(
+                format!("{name}.{suffix}"),
+                format!("{gguf}.{suffix}"),
+                Part::Whole,
+            ));
+        }
+    };
+    let seanet = |index: usize| format!("encoder.encoder.layers.{index}");
+    let stages = cfg.upsampling_ratios.len();
+    both(format!("{}.conv", seanet(0)), "a.seanet.conv_in".into());
+    for stage in 0..stages {
+        let gguf = |t: &str| format!("a.seanet.blk.{stage}.{t}");
+        both(
+            format!("{}.block.1.conv", seanet(3 * stage + 1)),
+            gguf("res_conv1"),
+        );
+        both(
+            format!("{}.block.3.conv", seanet(3 * stage + 1)),
+            gguf("res_conv2"),
+        );
+        both(
+            format!("{}.conv", seanet(3 * stage + 3)),
+            gguf("scale_conv"),
+        );
+    }
+    both(
+        format!("{}.conv", seanet(3 * stages + 2)),
+        "a.seanet.conv_out".into(),
+    );
+    entries.push(Entry::new(
+        "encoder.downsample.conv.weight",
+        "a.downsample.conv.weight",
+        Part::Whole,
+    ));
+    for layer in 0..cfg.num_hidden_layers {
+        let name = |t: &str| format!("encoder.encoder_transformer.layers.{layer}.{t}");
+        let gguf = |t: &str| format!("a.gen.enc.tfm.blk.{layer}.{t}");
+        for (ours, theirs) in [
+            ("input_layernorm.weight", "ln1.weight"),
+            ("input_layernorm.bias", "ln1.bias"),
+            ("self_attn.q_proj.weight", "attn_q.weight"),
+            ("self_attn.k_proj.weight", "attn_k.weight"),
+            ("self_attn.v_proj.weight", "attn_v.weight"),
+            ("self_attn.o_proj.weight", "attn_out.weight"),
+            ("self_attn_layer_scale.scale", "ls1.weight"),
+            ("post_attention_layernorm.weight", "ln2.weight"),
+            ("post_attention_layernorm.bias", "ln2.bias"),
+            ("mlp.fc1.weight", "ffn_up.weight"),
+            ("mlp.fc2.weight", "ffn_down.weight"),
+            ("mlp_layer_scale.scale", "ls2.weight"),
+        ] {
+            entries.push(Entry::new(name(ours), gguf(theirs), Part::Whole));
+        }
+    }
+    let quantizer = "encoder.quantizer";
+    let codebook = |half: &str, layer: usize| format!("{quantizer}.{half}.layers.{layer}.codebook");
+    let semantic = "semantic_residual_vector_quantizer";
+    let acoustic = "acoustic_residual_vector_quantizer";
+    for (half, gguf) in [(semantic, "first"), (acoustic, "rest")] {
+        entries.push(Entry::new(
+            format!("{quantizer}.{half}.input_proj.weight"),
+            format!("a.gen.enc.quant.{gguf}.in_proj.weight"),
+            Part::Unsqueeze,
+        ));
+    }
+    let first = "a.gen.enc.quant.first.codebook.weight";
+    entries.push(Entry::new(
+        format!("{}.embed_sum", codebook(semantic, 0)),
+        first,
+        Part::Whole,
+    ));
+    entries.push(Entry::new(
+        format!("{}.cluster_usage", codebook(semantic, 0)),
+        first,
+        Part::Counts(None),
+    ));
+    let rest_books = "a.gen.enc.quant.rest.codebook.weight";
+    for layer in 0..rest {
+        entries.push(Entry::new(
+            format!("{}.embed_sum", codebook(acoustic, layer)),
+            rest_books,
+            Part::Slice(layer),
+        ));
+        entries.push(Entry::new(
+            format!("{}.cluster_usage", codebook(acoustic, layer)),
+            rest_books,
+            Part::Counts(Some(layer)),
+        ));
+    }
+    entries
+}
+
+/// Why a Base checkpoint's files cannot clone a voice, if they cannot: which of the speaker
+/// encoder and the codec's encoder `has` (whether the files hold a tensor) finds missing.
+fn missing_for_cloning(cfg: &EncoderConfig, has: impl Fn(&str) -> bool) -> Option<String> {
+    let mut missing = Vec::new();
+    if !has("a.conv1d.0.weight") {
+        missing.push("the speaker encoder (a.conv1d.0, a.blk.N.*, mm.a.fc, ...)");
+    }
+    if !has("a.seanet.conv_in.weight") || !has("a.gen.enc.quant.first.codebook.weight") {
+        missing.push("the codec's encoder (a.seanet.*, a.downsample.conv, a.gen.enc.*)");
+    }
+    if !missing.is_empty() {
+        return Some(format!(
+            "this Base checkpoint's mmproj lacks {}, which cloning a voice needs. A converter \
+             from before llama.cpp wrote the codec's encoder leaves it out, as in ggml-org's \
+             Base mmproj; use a newer conversion, such as super-libre's Base GGUFs, or the \
+             safetensors",
+            missing.join(" and ")
+        ));
+    }
+    if cfg.num_residual_layers != 1 {
+        return Some(format!(
+            "the codec's encoder has {} residual units a stage, where the GGUF layout has one",
+            cfg.num_residual_layers
+        ));
+    }
+    None
+}
+
 /// The two files of a Qwen3-TTS checkpoint published as GGUF, read by the checkpoint's names.
 pub struct GgufCheckpoint {
     gguf: Gguf,
@@ -389,6 +567,8 @@ pub struct GgufCheckpoint {
     talker: Vec<Entry>,
     /// The codec decoder's.
     decoder: Vec<Entry>,
+    /// The codec encoder's, for a Base checkpoint; empty otherwise.
+    encoder: Vec<Entry>,
     /// The file's bytes read so far, for a load's progress.
     read: Arc<AtomicU64>,
     /// The first failure to read, which the load reports once the model is built.
@@ -397,7 +577,8 @@ pub struct GgufCheckpoint {
 
 impl GgufCheckpoint {
     /// Opens `files`, the talker and its `mmproj` in either order, and checks that they are the
-    /// pieces of the checkpoint `cfg` and `decoder` describe.
+    /// pieces of the checkpoint `cfg` and `codec` describe: for a Base checkpoint, the speaker
+    /// encoder and the codec's encoder included.
     ///
     /// # Errors
     /// If a file cannot be read, they are not a Qwen3-TTS talker and `mmproj`, or a tensor the
@@ -405,7 +586,7 @@ impl GgufCheckpoint {
     pub fn open(
         files: &[PathBuf],
         cfg: &Config,
-        decoder: &DecoderConfig,
+        codec: &SpeechTokenizerConfig,
         read: &Arc<AtomicU64>,
     ) -> Result<Self, String> {
         let gguf = Gguf::open(files).map_err(|e| format!("reading the GGUF files: {e}"))?;
@@ -427,25 +608,35 @@ impl GgufCheckpoint {
                  qwen3tts_gen) among the files, found {projector}"
             ));
         }
-        if cfg.speaker_encoder_config.is_some() {
-            return Err(
-                "a Base checkpoint as GGUF is not supported yet: its speaker encoder and the \
-                 codec's encoder are not mapped"
-                    .to_string(),
-            );
-        }
+        let rest = |name: &str| gguf.tensor(name).map_or(0, |t| t.shape[0]);
         let projects = gguf.tensor("a.gen.code.proj_in.weight").is_some();
-        let rest = gguf
-            .tensor("a.gen.wav.quant.rest.codebook.weight")
-            .map_or(0, |t| t.shape[0]);
+        let mut talker = talker_entries(cfg, projects);
+        let mut encoder = Vec::new();
+        if let Some(speaker) = &cfg.speaker_encoder_config {
+            let ecfg = &codec.encoder_config;
+            if let Some(why) = missing_for_cloning(ecfg, |name| gguf.tensor(name).is_some()) {
+                return Err(why);
+            }
+            talker.extend(speaker_encoder_entries(speaker));
+            encoder = encoder_entries(ecfg, rest("a.gen.enc.quant.rest.codebook.weight"));
+        }
         let source = Self {
-            talker: talker_entries(cfg, projects),
-            decoder: decoder_entries(decoder, rest),
+            talker,
+            decoder: decoder_entries(
+                &codec.decoder_config,
+                rest("a.gen.wav.quant.rest.codebook.weight"),
+            ),
+            encoder,
             gguf,
             read: Arc::clone(read),
             error: Mutex::new(None),
         };
-        for entry in source.talker.iter().chain(&source.decoder) {
+        for entry in source
+            .talker
+            .iter()
+            .chain(&source.decoder)
+            .chain(&source.encoder)
+        {
             if source.gguf.tensor(&entry.gguf).is_none() {
                 return Err(format!(
                     "the GGUF files have no {} (for {})",
@@ -542,6 +733,11 @@ impl GgufCheckpoint {
     /// The codec decoder's tensors, in f32, the type it loads in.
     pub fn decoder_tensors(self: &Arc<Self>) -> Vec<StoreTensor> {
         self.tensors(&self.decoder, &[], DType::F32)
+    }
+
+    /// The codec encoder's tensors, in f32 too: none but a Base checkpoint's.
+    pub fn encoder_tensors(self: &Arc<Self>) -> Vec<StoreTensor> {
+        self.tensors(&self.encoder, &[], DType::F32)
     }
 
     fn tensors(
@@ -831,6 +1027,162 @@ mod tests {
         }
     }
 
+    fn base_configs() -> (SpeakerEncoderConfig, EncoderConfig) {
+        let codec: SpeechTokenizerConfig = serde_json::from_value(serde_json::json!({
+            "decoder_config": {
+                "codebook_size": 2048, "codebook_dim": 512, "latent_dim": 1024,
+                "decoder_dim": 1536, "hidden_size": 512, "intermediate_size": 1024,
+                "num_attention_heads": 16, "num_key_value_heads": 16, "head_dim": 64,
+                "num_hidden_layers": 8, "rms_norm_eps": 1e-5, "rope_theta": 10000.0,
+                "max_position_embeddings": 8000, "sliding_window": 72, "num_quantizers": 16,
+                "num_semantic_quantizers": 1, "upsample_rates": [8, 5, 4, 3],
+                "upsampling_ratios": [2, 2], "hidden_act": "silu",
+            },
+            "encoder_config": {
+                "audio_channels": 1, "num_filters": 64, "upsampling_ratios": [8, 6, 5, 4],
+                "kernel_size": 7, "residual_kernel_size": 3, "last_kernel_size": 3,
+                "dilation_growth_rate": 2, "compress": 2, "num_residual_layers": 1,
+                "hidden_size": 512, "num_hidden_layers": 8, "num_attention_heads": 8,
+                "num_key_value_heads": 8, "head_dim": 64, "intermediate_size": 2048,
+                "hidden_act": "gelu", "norm_eps": 1e-5, "rope_theta": 10000.0,
+                "max_position_embeddings": 8000, "sliding_window": 250, "num_quantizers": 32,
+                "num_semantic_quantizers": 1, "codebook_size": 2048, "codebook_dim": 256,
+                "vector_quantization_hidden_dimension": 256, "sampling_rate": 24000,
+                "_frame_rate": 12.5, "attention_bias": false, "use_causal_conv": true,
+                "use_conv_shortcut": false, "pad_mode": "constant",
+            },
+            "input_sample_rate": 24000, "output_sample_rate": 24000,
+            "decode_upsample_rate": 1920, "encode_downsample_rate": 1920,
+            "encoder_valid_num_quantizers": 16,
+        }))
+        .unwrap();
+        let speaker: SpeakerEncoderConfig =
+            serde_json::from_value(serde_json::json!({"enc_dim": 1024, "sample_rate": 24000}))
+                .unwrap();
+        (speaker, codec.encoder_config)
+    }
+
+    fn unique(entries: &[Entry]) -> bool {
+        let mut names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
+        let len = names.len();
+        names.dedup();
+        names.len() == len
+    }
+
+    #[test]
+    fn the_speaker_encoders_names_are_the_checkpoints() {
+        let (speaker, _) = base_configs();
+        let entries = speaker_encoder_entries(&speaker);
+        let gguf = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .gguf
+                .clone()
+        };
+        // The 76 tensors of the 0.6B and 1.7B Base checkpoints' speaker encoders.
+        assert_eq!(entries.len(), 76);
+        assert!(unique(&entries));
+        assert_eq!(
+            gguf("speaker_encoder.blocks.0.conv.weight"),
+            "a.conv1d.0.weight"
+        );
+        assert_eq!(
+            gguf("speaker_encoder.blocks.3.res2net_block.blocks.6.conv.bias"),
+            "a.blk.3.res2.6.bias"
+        );
+        assert_eq!(
+            gguf("speaker_encoder.blocks.2.tdnn1.conv.weight"),
+            "a.blk.2.conv_pw1.weight"
+        );
+        assert_eq!(
+            gguf("speaker_encoder.blocks.1.se_block.conv2.bias"),
+            "a.blk.1.se_conv2.bias"
+        );
+        assert_eq!(gguf("speaker_encoder.mfa.conv.weight"), "a.conv_out.weight");
+        assert_eq!(
+            gguf("speaker_encoder.asp.tdnn.conv.bias"),
+            "a.asp_tdnn.bias"
+        );
+        assert_eq!(gguf("speaker_encoder.asp.conv.weight"), "a.asp_attn.weight");
+        assert_eq!(gguf("speaker_encoder.fc.weight"), "mm.a.fc.weight");
+    }
+
+    #[test]
+    fn the_codec_encoders_names_are_the_checkpoints() {
+        let (_, cfg) = base_configs();
+        let entries = encoder_entries(&cfg, 15);
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .clone()
+        };
+        assert!(unique(&entries));
+        assert_eq!(
+            find("encoder.encoder.layers.0.conv.bias").gguf,
+            "a.seanet.conv_in.bias"
+        );
+        assert_eq!(
+            find("encoder.encoder.layers.10.block.3.conv.weight").gguf,
+            "a.seanet.blk.3.res_conv2.weight"
+        );
+        assert_eq!(
+            find("encoder.encoder.layers.6.conv.weight").gguf,
+            "a.seanet.blk.1.scale_conv.weight"
+        );
+        assert_eq!(
+            find("encoder.encoder.layers.14.conv.weight").gguf,
+            "a.seanet.conv_out.weight"
+        );
+        assert_eq!(
+            find("encoder.encoder_transformer.layers.7.mlp.fc2.weight").gguf,
+            "a.gen.enc.tfm.blk.7.ffn_down.weight"
+        );
+        assert_eq!(
+            find("encoder.quantizer.acoustic_residual_vector_quantizer.input_proj.weight"),
+            Entry::new(
+                "encoder.quantizer.acoustic_residual_vector_quantizer.input_proj.weight",
+                "a.gen.enc.quant.rest.in_proj.weight",
+                Part::Unsqueeze
+            )
+        );
+        assert_eq!(
+            find(
+                "encoder.quantizer.acoustic_residual_vector_quantizer.layers.14.codebook.embed_sum"
+            )
+            .part,
+            Part::Slice(14)
+        );
+        assert_eq!(
+            find("encoder.quantizer.semantic_residual_vector_quantizer.layers.0.codebook.cluster_usage")
+                .part,
+            Part::Counts(None)
+        );
+    }
+
+    #[test]
+    fn a_base_mmproj_without_the_encoders_is_refused() {
+        let (_, cfg) = base_configs();
+        let all = |_: &str| true;
+        assert_eq!(missing_for_cloning(&cfg, all), None);
+        // ggml-org's Base mmproj: the speaker encoder, no codec encoder.
+        let ggml_org =
+            |name: &str| !name.starts_with("a.seanet.") && !name.starts_with("a.gen.enc.");
+        let why = missing_for_cloning(&cfg, ggml_org).unwrap();
+        assert!(why.contains("the codec's encoder"), "{why}");
+        assert!(!why.contains("the speaker encoder"), "{why}");
+        // A CustomVoice mmproj: neither.
+        let why = missing_for_cloning(&cfg, |name| !name.starts_with("a.")).unwrap();
+        assert!(
+            why.contains("the speaker encoder") && why.contains("and the codec's encoder"),
+            "{why}"
+        );
+    }
+
     /// The codec decoder of a GGUF checkpoint's `mmproj` (`QWEN_TTS_TEST_GGUF_DIR`) decodes as
     /// the one of its `speech_tokenizer/model.safetensors` (`QWEN_TTS_TEST_SAFETENSORS_DIR`),
     /// within what the bf16 copies of its f32 matrices and codebooks cost.
@@ -862,9 +1214,8 @@ mod tests {
         )
         .unwrap();
         let files = files_in(&gg).unwrap();
-        let source =
-            Arc::new(GgufCheckpoint::open(&files, &config, &codec.decoder_config, &read).unwrap());
-        let mut from_gguf = SpeechTokenizer::load_gguf(&codec, &source, &device).unwrap();
+        let source = Arc::new(GgufCheckpoint::open(&files, &config, &codec, &read).unwrap());
+        let mut from_gguf = SpeechTokenizer::load_gguf(&codec, &source, &device, false).unwrap();
 
         let groups = config.talker_config.num_code_groups as u32;
         let codes: Vec<u32> = (0..40 * groups)
@@ -891,6 +1242,68 @@ mod tests {
         assert!(
             gguf > rounded - 3.0,
             "{gguf} dB, against {rounded} dB rounded"
+        );
+    }
+
+    /// The codec's encoder of a Base checkpoint's `mmproj` (`QWEN_TTS_TEST_GGUF_DIR`) gives the
+    /// codes of a reference recording (`QWEN_TTS_TEST_REFERENCE`) that the one of its
+    /// `speech_tokenizer/model.safetensors` (`QWEN_TTS_TEST_SAFETENSORS_DIR`) gives, all but a
+    /// few: the GGUF keeps its transformer's matrices in f16.
+    #[test]
+    #[ignore = "needs a Base checkpoint as safetensors and as GGUF"]
+    fn the_codec_encoder_of_a_gguf_encodes_as_its_safetensors() {
+        use crate::qwen3::config::SpeechTokenizerConfig;
+        use crate::qwen3::speech_tokenizer::SpeechTokenizer;
+        let var = |name: &str| std::env::var(name).map(PathBuf::from).ok();
+        let (Some(st), Some(gg)) = (
+            var("QWEN_TTS_TEST_SAFETENSORS_DIR"),
+            var("QWEN_TTS_TEST_GGUF_DIR"),
+        ) else {
+            panic!("QWEN_TTS_TEST_SAFETENSORS_DIR and QWEN_TTS_TEST_GGUF_DIR are not set");
+        };
+        let device = crate::qwen3::test_device();
+        let config: Config =
+            serde_json::from_slice(&std::fs::read(st.join("config.json")).unwrap()).unwrap();
+        let codec: SpeechTokenizerConfig = serde_json::from_slice(
+            &std::fs::read(st.join("speech_tokenizer/config.json")).unwrap(),
+        )
+        .unwrap();
+        let read = Arc::new(AtomicU64::new(0));
+        let mut from_st = SpeechTokenizer::load_with_encoder(
+            &codec,
+            &st.join("speech_tokenizer/model.safetensors"),
+            &device,
+            &read,
+        )
+        .unwrap();
+        let files = files_in(&gg).unwrap();
+        let source = Arc::new(GgufCheckpoint::open(&files, &config, &codec, &read).unwrap());
+        let mut from_gguf = SpeechTokenizer::load_gguf(&codec, &source, &device, true).unwrap();
+
+        let pcm = crate::qwen3::test_reference();
+        let a = from_st.encode(&pcm).unwrap();
+        let b = from_gguf.encode(&pcm).unwrap();
+        assert_eq!(a.len(), b.len());
+        let groups = codec.encoder_valid_num_quantizers;
+        let same = a.iter().zip(&b).filter(|(x, y)| x == y).count();
+        let first = a
+            .iter()
+            .zip(&b)
+            .step_by(groups)
+            .filter(|(x, y)| x == y)
+            .count();
+        let frames = a.len() / groups;
+        eprintln!(
+            "the codec's encoder from the GGUF: {same} of {} codes as from the safetensors, \
+             {first} of {frames} first codes",
+            a.len()
+        );
+        // A code differs where a residual sits about as near two codebook entries; one
+        // that differs changes what the codebooks after it are given.
+        assert!(
+            same * 100 >= a.len() * 95,
+            "{same} of {} codes are the same",
+            a.len()
         );
     }
 }

@@ -1041,7 +1041,7 @@ impl QwenTts {
             crate::qwen3::gguf::GgufCheckpoint::open(
                 files,
                 &checkpoint.config,
-                &checkpoint.speech_tokenizer.decoder_config,
+                &checkpoint.speech_tokenizer,
                 &read,
             )
             .map_err(|e| anyhow!("opening {files:?}: {e}"))?,
@@ -1053,9 +1053,14 @@ impl QwenTts {
             crate::qwen3::precision(&device).map_err(|e| anyhow!(e))?,
             started.elapsed()
         );
-        let speech_tokenizer =
-            SpeechTokenizer::load_gguf(&checkpoint.speech_tokenizer, &source, &device)
-                .map_err(|e| anyhow!("building the codec from {files:?}: {e}"))?;
+        // A Base checkpoint's codec encoder, as from safetensors.
+        let speech_tokenizer = SpeechTokenizer::load_gguf(
+            &checkpoint.speech_tokenizer,
+            &source,
+            &device,
+            checkpoint.kind == Kind::Base,
+        )
+        .map_err(|e| anyhow!("building the codec from {files:?}: {e}"))?;
         let model = Self::assemble(
             checkpoint,
             talker,
