@@ -24,7 +24,7 @@ use burn_store::{KeyRemapper, ModuleAdapter, ModuleSnapshot, SafetensorsStore};
 
 use crate::qwen3::config::{DecoderConfig, EncoderConfig, SpeechTokenizerConfig};
 use crate::qwen3::transformer::{
-    Attention, KvCache, LayerScale, RotarySlice, Step, Transformer, TransformerConfig,
+    Attention, KvCache, LayerCache, LayerScale, RotarySlice, Step, Transformer, TransformerConfig,
     TransformerState,
 };
 
@@ -880,8 +880,11 @@ impl EncoderLayer {
             self.input_layernorm.forward(xs.clone()),
             bias,
             rotary,
-            cache,
-            Step::Static { offset: 0 },
+            LayerCache::Growing(cache),
+            Step {
+                offset: 0,
+                length: None,
+            },
         );
         let xs = xs + self.self_attn_layer_scale.forward(hidden);
         let hidden = self
@@ -1249,6 +1252,31 @@ impl SpeechTokenizer {
         Ok(Self::assemble(cfg, model, device))
     }
 
+    /// Loads the decoder from the `mmproj` of a checkpoint published as GGUF files, see
+    /// [`crate::qwen3::gguf`]. A GGUF has no encoder this reads.
+    pub fn load_gguf(
+        cfg: &SpeechTokenizerConfig,
+        source: &Arc<crate::qwen3::gguf::GgufCheckpoint>,
+        device: &Device,
+    ) -> Result<Self, String> {
+        let (model, result) = device.memory_persistent_allocations((), |()| {
+            let mut model = SpeechTokenizerModel::init(cfg, device, false)?;
+            let (tensors, _) = remapper(cfg)?.remap(source.decoder_tensors());
+            let result = model.apply(
+                tensors,
+                None,
+                Some(Box::new(crate::qwen3::CheckpointAdapter)),
+                false,
+            );
+            Ok::<_, String>((model, result))
+        })?;
+        if let Some(error) = source.error() {
+            return Err(error);
+        }
+        crate::qwen3::check_apply_result("speech tokenizer", &result)?;
+        Ok(Self::assemble(cfg, model, device))
+    }
+
     /// The codec `cfg` describes with every weight zero, the encoder included when
     /// `with_encoder`: the shapes of a loaded one, in the f32 the checkpoints store it in, so
     /// it runs the same kernels without them. Unlike [`load`](Self::load)'s, its weights live
@@ -1277,6 +1305,22 @@ impl SpeechTokenizer {
             config: cfg.clone(),
             device: device.clone(),
         }
+    }
+
+    /// Rounds every weight to bf16 and back, the precision a GGUF's copy of the f32
+    /// checkpoint keeps at best: what [`crate::qwen3::gguf`]'s test holds a GGUF's codec to.
+    #[cfg(test)]
+    pub(crate) fn round_weights_to_bf16(&mut self) {
+        struct Round;
+        impl burn::module::ModuleMapper for Round {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                param.map(|tensor| {
+                    let dtype = tensor.dtype();
+                    tensor.cast(DType::BF16).cast(dtype)
+                })
+            }
+        }
+        self.model = self.model.clone().map(&mut Round);
     }
 
     /// Whether the encoder was loaded, see [`load_with_encoder`](Self::load_with_encoder).
