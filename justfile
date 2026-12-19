@@ -15,6 +15,9 @@
 # is a GPU build; the recipes that test pass `flex` instead, a CPU backend that
 # exists only so the suite runs without a GPU.
 
+# Windows has no `sh`: recipes run in cmd there.
+set windows-shell := ["cmd.exe", "/c"]
+
 tokenizer_url := "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json"
 tokenizer_dir := justfile_directory() / "target/test-backend"
 

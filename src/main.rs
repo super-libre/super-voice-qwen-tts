@@ -7,7 +7,8 @@
 //!
 //! A subprocess backend: the daemon spawns this binary inside a hardened
 //! `systemd-run --user` transient unit and drives the `/v1` contract over a
-//! Unix socket. Three environment variables are the whole interface —
+//! Unix socket, or on Windows a named pipe whose first instance it hands down
+//! (see `transport`). Three environment variables are the whole interface —
 //! `SUPER_VOICE_BACKEND_SOCKET` names the socket to bind, `SUPER_VOICE_BACKEND_DIR`
 //! the directory holding `backend.toml` and the downloaded weights, and
 //! `SUPER_VOICE_BACKEND_CACHE_DIR` the one writable place anything may be kept
@@ -28,6 +29,7 @@ mod progress;
 mod prompt;
 mod qwen3;
 mod server;
+mod transport;
 mod voice_cache;
 mod voices;
 
@@ -37,9 +39,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::UnixListener;
 
-/// Names the Unix socket to bind.
+/// Names the Unix socket to bind, or on Windows the pipe to serve.
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
@@ -106,19 +107,10 @@ async fn run() -> Result<()> {
         std::env::var(ENV_SOCKET).with_context(|| format!("{ENV_SOCKET} is not set"))?,
     );
 
-    // The socket directory is the one path the sandbox leaves writable, and a
-    // stale socket from a killed unit would make `bind` fail with EADDRINUSE.
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let _ = std::fs::remove_file(&socket_path);
-
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("binding {}", socket_path.display()))?;
+    let mut listener = transport::Listener::bind(&socket_path)?;
     log::info!(
         "qwen backend listening on {} (dir {})",
-        socket_path.display(),
+        listener.path().display(),
         backend_dir.display()
     );
 
@@ -126,8 +118,8 @@ async fn run() -> Result<()> {
     let app = server::router(state);
 
     loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(pair) => pair,
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
             Err(e) => {
                 log::error!("accept failed: {e}");
                 continue;
