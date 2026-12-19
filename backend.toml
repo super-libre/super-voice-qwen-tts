@@ -139,6 +139,13 @@
     target = "aarch64-apple-darwin"
     accel = "metal"
 
+# Windows. No CUDA or ROCm build for it yet: a GPU runs the Vulkan one.
+[[assets.subprocess]]
+    file = "qwen-x86_64-pc-windows-msvc-vulkan.tar.gz"
+    target = "x86_64-pc-windows-msvc"
+    accel = "vulkan"
+    vulkan_api = "1.2"
+
     # ---------------------------------------------------------------------------
     # The 0.6B CustomVoice checkpoint: the default. Nine voices, ten languages, and
     # the smallest of the three, which is what makes it the one worth trying on a
