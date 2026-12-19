@@ -425,8 +425,8 @@ impl std::fmt::Debug for QwenTts {
 /// One build serves one accelerator: Burn's backends are cargo features, and
 /// the asset that carries this binary declares the matching `accel`. The
 /// constant is what `GET /v1/status` reports and what the mismatch warning in
-/// [`select_device`] compares against.
-const BUILT_FOR: &str = if cfg!(feature = "cuda") {
+/// [`select_device`] compares against, and what `--built-for` prints.
+pub const BUILT_FOR: &str = if cfg!(feature = "cuda") {
     "cuda"
 } else if cfg!(feature = "rocm") {
     "rocm"

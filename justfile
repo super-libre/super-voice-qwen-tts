@@ -53,23 +53,41 @@ build-metal *args:
 # release workflow tarballs it under the same name, so a local install and a
 # published one stage the same bytes.
 #
-# Build and stage the binary for Import-from-dir. Usage: just stage [args]
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build has. Super Voice reads it when the directory is installed; without it,
+# it cannot tell, and keeps whichever accelerator was selected before. The
+# staged binary names its own accelerator, so the two cannot disagree: a `wgpu`
+# build names Vulkan on Linux and Metal on macOS, and elsewhere fails the stage.
+# A CUDA build's has no `cuda_major`: the binary does not know it, and the file
+# may leave it out. The old file goes first, so a stage that fails leaves none.
+#
+# Build and stage the binary, to install this directory in Super Voice with
+# "Install manually" > "Local folder". Usage: just stage [args]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-qwen-tts super-voice-backend-qwen-tts
-    @echo "staged super-voice-backend-qwen-tts — this directory is now installable with Import from dir"
+    accel="$(./super-voice-backend-qwen-tts --built-for)"
+    target="$(rustc --print host-tuple)"
+    : "${accel:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": "%s" }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-qwen-tts ($accel) — install this directory in Super Voice with Install manually > Local folder"
 
 # Remove build output.
 clean:
     cargo clean
 
-# `cargo clean` only touches target/. These four are the rest of what a build
+# `cargo clean` only touches target/. These five are the rest of what a build
 # leaves behind, and the only build artifacts .gitignore lists beside it: the
-# binary `stage` copies to the repo root, the lcov report `coverage-lcov`
-# writes, and the profile data coverage runs can drop in the working directory.
+# binary `stage` copies to the repo root and the `build.json` it writes beside
+# it, the lcov report `coverage-lcov` writes, and the profile data coverage runs
+# can drop in the working directory.
 #
 # Remove build output and every generated artifact in the tree.
 clean-all: clean
-    rm -f super-voice-backend-qwen-tts lcov.info *.profraw *.profdata
+    rm -f super-voice-backend-qwen-tts build.json lcov.info *.profraw *.profdata
 
 # Runs a clippy check — mirrors Super Voice's lint. Twice: the default Vulkan
 # build, and the `flex` one the tests run on, whose device arm only it compiles.
