@@ -589,6 +589,12 @@ pub struct GenerationConfig {
     pub repetition_penalty: f32,
     /// Seeds the device's random number generator, which the sampling draws its noise from.
     pub seed: u64,
+    /// Positions the talker's cache holds at the least, 0 for what the prompt asks.
+    ///
+    /// The decode step attends over the whole cache, so its kernels are keyed on the cache's
+    /// size and each size a generation can grow to is tuned on its first use. A warm-up sets
+    /// this to reach those sizes in a few frames rather than in minutes of speech.
+    pub min_capacity: usize,
 }
 
 impl Default for GenerationConfig {
@@ -607,6 +613,7 @@ impl Default for GenerationConfig {
             },
             repetition_penalty: 1.05,
             seed: 299792458,
+            min_capacity: 0,
         }
     }
 }
@@ -1070,6 +1077,7 @@ impl Qwen3Tts {
     fn prepare_talker(&mut self, prefix_len: usize, config: &GenerationConfig) {
         if self.talker_step.as_ref().is_some_and(|step| {
             step.capacity > prefix_len
+                && step.capacity >= config.min_capacity
                 && step.sampling == config.sampling
                 && step.repetition_penalty == config.repetition_penalty
         }) {
@@ -1077,7 +1085,9 @@ impl Qwen3Tts {
         }
         // The old step replays against the old cache, so it goes before that does.
         self.talker_step = None;
-        let capacity = (prefix_len + 256).next_power_of_two();
+        let capacity = (prefix_len + 256)
+            .next_power_of_two()
+            .max(config.min_capacity.next_power_of_two());
         let cfg = self.config.talker_config.transformer_config();
         let hidden = self.config.talker_config.hidden_size;
         let state = Rc::new(RefCell::new(TalkerStepState {
@@ -1709,6 +1719,32 @@ impl Qwen3Tts {
         };
         let input = self.frame.borrow().acc.clone() + text;
         self.talker_step(input, prefix_len + step, config);
+    }
+
+    /// Runs the talker's prefix pass over `rows` positions of zeros, into a cache sized as a
+    /// prompt of that length sizes it, and waits for it.
+    ///
+    /// The prefix pass takes its shapes from the length of the prompt, and that length depends
+    /// on more than the text: a description, a cloned voice's reference, the language. A
+    /// warm-up runs this at the lengths a prompt can reach rather than building prompts that
+    /// happen to reach them; the values do not matter to what gets compiled and tuned.
+    pub fn warm_up_prefix(&mut self, rows: usize, config: &GenerationConfig) {
+        self.prepare_talker(rows, config);
+        let hidden_size = self.config.talker_config.hidden_size;
+        let embeds = Tensor::<3>::zeros([1, rows, hidden_size], (&self.device, self.dtype));
+        let step = self.talker_step.as_ref().expect("just prepared");
+        let hidden = self.model.talker.model.transformer.forward(
+            embeds,
+            0,
+            &mut step.state.borrow_mut().transformer,
+        );
+        let _ = hidden.narrow(1, rows - 1, 1).into_data();
+    }
+
+    /// Drops the talker's step and its cache, for the next generation to size them from its
+    /// own prompt: a warm-up's [`GenerationConfig::min_capacity`] is not kept for a request.
+    pub fn release_talker(&mut self) {
+        self.talker_step = None;
     }
 
     /// The dtype the talker runs in.

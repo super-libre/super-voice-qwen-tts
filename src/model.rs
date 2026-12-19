@@ -105,6 +105,49 @@ const WARM_UP_LENGTHS: [usize; 5] = [60, 150, 260, 370, 480];
 /// length above.
 const DEEP_WARM_UP_FRAMES: usize = 375;
 
+/// Prompt lengths, in positions, the warm-up runs the talker's prefix pass at,
+/// beyond the ones the ladder's prompts reach.
+///
+/// A prompt is the text, and around it a description or instructions, a
+/// cloned voice's reference, the chat template: a short sentence in a
+/// speaker's voice is a dozen positions, and a long one with a voice description, or a
+/// clone's thirty-second reference, several hundred. The kernels are tuned per
+/// power of two of that length, so these are the powers of two the ladder's
+/// English prompts miss, up to the longest a request can make: five hundred
+/// characters of a language with a token a character, behind a description.
+const WARM_UP_PREFIX_ROWS: [usize; 5] = [16, 32, 256, 512, 1024];
+
+/// Sizes of the talker's cache the warm-up decodes a few frames at.
+///
+/// The decode step attends over the whole cache, so its kernels are tuned per
+/// size, and the cache is sized from the prompt and doubles as the generation
+/// outgrows it: 512 positions holds the ladder's prompts, 1024 a long prompt
+/// or a long utterance, 2048 both. Past that is two minutes of speech, which
+/// one request's text does not reach.
+const WARM_UP_CAPACITIES: [usize; 2] = [1024, 2048];
+
+/// Frames the warm-up decodes at each of [`WARM_UP_CAPACITIES`]: enough for
+/// the step to run, captured, more than once.
+const CAPACITY_WARM_UP_FRAMES: usize = 3;
+
+/// The cloned voices a checkpoint that clones warms up with as an in-context
+/// example, as `(seconds of reference, characters of text)`.
+///
+/// A voice registered with its transcript is spoken by continuing its
+/// recording: the prompt holds the reference's codec frames, and its
+/// transcript is read before the text, so the prefix pass takes its length
+/// from the recording and the text's projection from both texts. A recording
+/// is up to `clone_ref_seconds`, thirty, and these span the powers of two
+/// that makes of both, at the lengths of text the ladder runs. Their frames
+/// are invented, as the warm-up's voice is, so the codec's encoder, which a
+/// real recording's length keys, is still tuned when one is registered.
+const ICL_WARM_UP: [(usize, usize); 5] = [(6, 60), (10, 480), (20, 480), (30, 60), (30, 480)];
+
+/// Characters of transcript per second of a cloned voice's recording, for
+/// the invented transcripts of [`ICL_WARM_UP`]: about what reading aloud
+/// makes.
+const ICL_WARM_UP_CHARS_PER_SECOND: usize = 15;
+
 /// The id the warm-up registers its invented voice under.
 ///
 /// Not a uuid, so it cannot collide with one the daemon sends: the daemon's
@@ -487,8 +530,14 @@ const BUILD_LAYERS: usize = 2;
 /// kernel cached.
 fn warm_up_work(phase: Phase) -> u64 {
     let ladder = WARM_UP_LENGTHS.len() * (STREAM_CHUNK_FRAMES + 1);
+    // The cloned voices' rungs only count for a checkpoint that clones; one
+    // that does not ends its step that much early.
+    let lengths = WARM_UP_PREFIX_ROWS.len()
+        + (WARM_UP_CAPACITIES.len() + ICL_WARM_UP.len()) * (CAPACITY_WARM_UP_FRAMES + 1);
     match phase {
-        Phase::InitialSetup => WARM_UP_CACHE_ENTRIES + (ladder + DEEP_WARM_UP_FRAMES + 1) as u64,
+        Phase::InitialSetup => {
+            WARM_UP_CACHE_ENTRIES + (ladder + lengths + DEEP_WARM_UP_FRAMES + 1) as u64
+        }
         Phase::Loading => ladder as u64,
     }
 }
@@ -748,7 +797,7 @@ impl QwenTts {
                 step,
                 Measure::warm_up(Arc::clone(&frames), warm_up_work(phase)),
             );
-            let warmed = model.warm_up(&frames);
+            let warmed = model.warm_up(&frames, phase == Phase::InitialSetup);
             // What `WARM_UP_CACHE_ENTRIES` and `warm_up_work` estimate, for
             // checking them against a card they were not measured on.
             log::info!(
@@ -838,7 +887,7 @@ impl QwenTts {
                 dtype,
             )?;
             model.zeroed = true;
-            let warmed = model.warm_up(&frames);
+            let warmed = model.warm_up(&frames, true);
             log::info!(
                 "the kernel build wrote {} kernel-cache entries and generated {} frames, \
                  against {} units expected",
@@ -1425,7 +1474,7 @@ impl QwenTts {
         should_continue: impl FnMut() -> bool,
         on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
-        self.generate(prepared, MAX_NEW_TOKENS, should_continue, on_audio)
+        self.generate(prepared, MAX_NEW_TOKENS, 0, should_continue, on_audio)
     }
 
     /// Compile and tune the kernels, so the first request does not.
@@ -1455,7 +1504,7 @@ impl QwenTts {
     /// Counts the frames it generates into `frames`, which with the kernels it
     /// compiles and tunes is how its progress is measured, and returns whether
     /// it ran to the end.
-    fn warm_up(&mut self, frames: &AtomicU64) -> bool {
+    fn warm_up(&mut self, frames: &AtomicU64, build: bool) -> bool {
         // A Base checkpoint has no default voice to warm up with — it speaks
         // only in a voice that was registered — so one is invented here, from a
         // few seconds of synthetic sound, and released when the warm-up is
@@ -1482,7 +1531,7 @@ impl QwenTts {
         } else {
             None
         };
-        let warmed = self.warm_up_shapes(scratch, frames);
+        let warmed = self.warm_up_shapes(scratch, frames, build);
         if let Some(voice) = scratch {
             self.forget_voice(voice);
         }
@@ -1492,7 +1541,7 @@ impl QwenTts {
     /// The warm-up itself, conditioned on `cloned` when the checkpoint needs a
     /// voice to speak at all. Counts its frames into `frames` and returns
     /// whether it ran to the end.
-    fn warm_up_shapes(&mut self, cloned: Option<&str>, frames: &AtomicU64) -> bool {
+    fn warm_up_shapes(&mut self, cloned: Option<&str>, frames: &AtomicU64, build: bool) -> bool {
         let voice = match cloned {
             Some(uuid) => Requested::Cloned(uuid),
             None => Requested::Default,
@@ -1518,7 +1567,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= STREAM_CHUNK_FRAMES
             };
-            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, keep_going, |_| true) {
+            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
                 log::warn!("the warm-up failed after {:.1?}: {e:#}", start.elapsed());
                 return false;
             }
@@ -1528,6 +1577,20 @@ impl QwenTts {
             "warmed {} prompt lengths up in {ladder:.1?}",
             WARM_UP_LENGTHS.len()
         );
+        // Only on a load that builds the kernels: what they tune is kept with
+        // the kernels, keyed on this build as the marker that says so is, and
+        // a later load would spend its time reading back shapes a request at
+        // them reads back on its own.
+        if build {
+            if !self.warm_up_lengths(voice, frames) {
+                return false;
+            }
+            if let Some(uuid) = cloned
+                && !self.warm_up_clones(uuid, frames)
+            {
+                return false;
+            }
+        }
         if ladder < DEEP_WARM_UP_THRESHOLD {
             return true;
         }
@@ -1550,7 +1613,7 @@ impl QwenTts {
             frames.fetch_add(1, Ordering::Relaxed);
             generated <= DEEP_WARM_UP_FRAMES
         };
-        let outcome = self.generate(&prepared, MAX_NEW_TOKENS, keep_going, |_| true);
+        let outcome = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true);
         match outcome {
             // The frame count says which of the two ended it, and a count well
             // under the cap means this pass warmed nothing it was meant to.
@@ -1568,18 +1631,140 @@ impl QwenTts {
         }
     }
 
+    /// The prompt lengths and cache sizes the ladder's prompts do not reach:
+    /// the prefix pass at each of [`WARM_UP_PREFIX_ROWS`], then a few frames
+    /// at each of [`WARM_UP_CAPACITIES`]. The talker's step goes after, for
+    /// the next request to size its cache from its own prompt. Counts its work
+    /// into `frames` and returns whether it ran to the end.
+    fn warm_up_lengths(&mut self, voice: Requested<'_>, frames: &AtomicU64) -> bool {
+        let start = std::time::Instant::now();
+        let generation = GenerationConfig::default();
+        for rows in WARM_UP_PREFIX_ROWS {
+            self.talker.warm_up_prefix(rows, &generation);
+            frames.fetch_add(1, Ordering::Relaxed);
+        }
+        let text: String = WARM_UP_TEXT.chars().take(WARM_UP_LENGTHS[0]).collect();
+        let prepared = match self.prepare(&text, voice, None, Some("en"), None, None) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("skipping the rest of the warm-up: {e}");
+                return false;
+            }
+        };
+        for capacity in WARM_UP_CAPACITIES {
+            // A cache already larger would be kept, see `prepare_talker`.
+            self.talker.release_talker();
+            let mut generated = 0_usize;
+            let keep_going = || {
+                generated += 1;
+                frames.fetch_add(1, Ordering::Relaxed);
+                generated <= CAPACITY_WARM_UP_FRAMES
+            };
+            let outcome = self.generate(&prepared, MAX_NEW_TOKENS, capacity, keep_going, |_| true);
+            if let Err(e) = outcome {
+                log::warn!("the warm-up failed at a cache of {capacity}: {e:#}");
+                self.talker.release_talker();
+                return false;
+            }
+        }
+        self.talker.release_talker();
+        log::info!(
+            "warmed {} prompt lengths and {} cache sizes up in {:.1?}",
+            WARM_UP_PREFIX_ROWS.len(),
+            WARM_UP_CAPACITIES.len(),
+            start.elapsed()
+        );
+        true
+    }
+
+    /// Generations in the voice `uuid` with an invented recording and
+    /// transcript as its in-context example, at each of [`ICL_WARM_UP`]: what
+    /// a voice registered with its transcript runs that one registered
+    /// without does not. The voice goes back to having none after. Counts its
+    /// frames into `frames` and returns whether it ran to the end.
+    fn warm_up_clones(&mut self, uuid: &str, frames: &AtomicU64) -> bool {
+        let start = std::time::Instant::now();
+        let groups = self.talker.num_code_groups();
+        let mut warmed = true;
+        for (seconds, length) in ICL_WARM_UP {
+            let transcript: String = WARM_UP_TEXT
+                .chars()
+                .take(seconds * ICL_WARM_UP_CHARS_PER_SECOND)
+                .collect();
+            let ref_ids = match self
+                .tokenizer
+                .encode(prompt::reference_text(&transcript), false)
+            {
+                Ok(e) => e.get_ids().to_vec(),
+                Err(e) => {
+                    log::warn!("skipping the cloned voices' warm-up: {e}");
+                    warmed = false;
+                    break;
+                }
+            };
+            // Whole frames of codec code 0: only how many there are matters.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let ref_frames = (seconds as f64 * self.frames_per_second).round() as usize;
+            let Some(voice) = self.voices.get_mut(uuid) else {
+                warmed = false;
+                break;
+            };
+            voice.icl = Some((ref_ids, vec![0; ref_frames * groups]));
+            let text: String = WARM_UP_TEXT.chars().take(length).collect();
+            let prepared =
+                match self.prepare(&text, Requested::Cloned(uuid), None, Some("en"), None, None) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::warn!("skipping the cloned voices' warm-up: {e}");
+                        warmed = false;
+                        break;
+                    }
+                };
+            let mut generated = 0_usize;
+            let keep_going = || {
+                generated += 1;
+                frames.fetch_add(1, Ordering::Relaxed);
+                generated <= CAPACITY_WARM_UP_FRAMES
+            };
+            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
+                log::warn!("the warm-up failed cloning from {seconds}s: {e:#}");
+                warmed = false;
+                break;
+            }
+        }
+        if let Some(voice) = self.voices.get_mut(uuid) {
+            voice.icl = None;
+        }
+        self.talker.release_talker();
+        if warmed {
+            log::info!(
+                "warmed {} cloned voices up in {:.1?}",
+                ICL_WARM_UP.len(),
+                start.elapsed()
+            );
+        }
+        warmed
+    }
+
     /// The generation both [`Self::synthesize`] and [`Self::warm_up`] run, with
-    /// the frame cap as the only difference between them.
+    /// the frame cap and the least cache size, see
+    /// [`GenerationConfig::min_capacity`], as the only differences between them.
     fn generate(
         &mut self,
         prepared: &Prepared,
         max_new_tokens: usize,
+        min_capacity: usize,
         mut should_continue: impl FnMut() -> bool,
         mut on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
         let mut generation = GenerationConfig {
             max_new_tokens,
             seed: fresh_seed(),
+            min_capacity,
             ..Default::default()
         };
         // Only the talker's own sampling. The code predictor draws the codec's
