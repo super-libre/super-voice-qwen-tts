@@ -1633,6 +1633,17 @@ impl Qwen3Tts {
         Ok((Tensor::cat(parts, 1), trailing, tts_pad))
     }
 
+    /// The positions the talker's prefix pass runs over for `prompt`: the length of the prefix
+    /// [`Self::generate_with_callback`] builds, built the same way and thrown away.
+    ///
+    /// # Errors
+    ///
+    /// When the prompt is one [`Self::generate_with_callback`] would refuse.
+    pub fn prefix_len(&self, prompt: &Prompt) -> Result<usize, String> {
+        self.build_prompt(prompt)
+            .map(|(embeds, _, _)| embeds.dims()[1])
+    }
+
     /// Predicts the remaining codebooks of the frame [`Self::start_frame`] started, into the
     /// frame's codes.
     fn predict_codes(&mut self) {
