@@ -34,8 +34,10 @@
     bytes = "1"
     # The model in `src/qwen3` is Burn's, vendored from this fork's `qwen3-tts`
     # example (see that module's provenance note). Burn is pinned by revision,
-    # to the tip of the fork's `wip/asr-combined` branch, the rev every Super
-    # Voice Burn backend pins: upstream Burn main plus what the fork carries.
+    # to the tip of the fork's `wip/burn-kquant-windows` branch, the rev every
+    # Super Voice GGUF backend pins: upstream Burn main plus what the fork
+    # carries. It is `wip/asr-combined` plus a fix that lets the GGUF reader
+    # build on Windows.
     # This backend uses its fusion fix, `burn-kquant`, attention
     # over a cache with the step's own keys appended, and the `rms_norm` and
     # `rotary_encoding` ops. `burn` has no stability guarantee between
@@ -47,24 +49,24 @@
     # generation instead of one per CUDA compute capability.
     burn = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         features = ["default", "cubecl"]
     }
     burn-cubecl = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         features = ["default"],
         optional = true
     }
     burn-fusion = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         features = ["default"],
         optional = true
     }
     burn-ir = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         optional = true
     }
     # Keeps the talker's and the code predictor's projections as Q4_K and Q6_K
@@ -75,20 +77,20 @@
     # (`src/qwen3/gguf.rs`).
     burn-kquant = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         default-features = false,
         features = ["gguf"]
     }
     burn-store = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         features = ["std", "safetensors"]
     }
     # Declares reads eager around the decode's code read, so that it is copied
     # before the next frame is queued (`src/qwen3/model.rs`).
     burn-std = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         default-features = false,
         features = ["std"]
     }
