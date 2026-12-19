@@ -84,6 +84,18 @@ jobs:
               image: "",
             }
 
+          # ARM Linux, built natively on GitHub's 22.04 ARM runner for the
+          # same glibc as the x86_64 builds: Vulkan, for the ARM boards and
+          # laptops whose GPU has a Vulkan driver (Mesa's Panfrost, Turnip and
+          # Asahi, among others). No CUDA or ROCm on ARM here.
+          - {
+              os: ubuntu-22.04-arm,
+              target: aarch64-unknown-linux-gnu,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+            }
+
           # Metal, on Apple Silicon only: macOS 26 is the last release for Intel
           # Macs. Nothing to install: wgpu reaches Metal through the system
           # framework, and CubeCL compiles its kernels to MSL at runtime, so
