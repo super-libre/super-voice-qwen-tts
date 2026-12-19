@@ -604,10 +604,7 @@ fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         not(feature = "vulkan"),
         feature = "metal"
     ))]
-    return (
-        Device::metal(burn::prelude::DeviceKind::DefaultDevice),
-        "metal",
-    );
+    return (Device::metal(), "metal");
     #[cfg(all(
         not(feature = "cuda"),
         not(feature = "rocm"),
