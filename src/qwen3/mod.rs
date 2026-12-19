@@ -69,7 +69,10 @@
 //! codes the talker continues from, see [`model::Prompt`].
 
 pub mod config;
+pub mod gguf;
+pub mod kquant;
 pub mod model;
+pub mod quantization;
 pub mod sampling;
 #[cfg(any(
     feature = "cuda",
@@ -90,8 +93,48 @@ use burn::module::{ModuleMapper, Param};
 use burn::nn::{LinearConfig, LinearLayout};
 use burn::prelude::Tensor;
 use burn::tensor::{DType, TensorData, bf16, f16};
-use burn_store::burn_pack::Tensor as PackTensor;
-use burn_store::{ModuleAdapter, ModuleContext, bridge};
+use burn_store::{ModuleAdapter, ModuleContext, StoreTensor, bridge};
+
+/// The kernels the talker and the code predictor run where they have a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kernels {
+    /// The fused ones, wherever the device and the weights allow them: the query and key, and
+    /// the gate and up, projections as one matrix each; the down projection with the `SiLU` and
+    /// product in its matvec; the hidden norms as `burn_kquant::rms_norm`; the head norms with
+    /// their rotation as `burn_kquant::norm_rope`; and a single query's attention over a fixed
+    /// cache as cubek's split-keys kernel.
+    Fused,
+    /// The composed operations those replace: separate projections, the `SiLU` and product
+    /// before the down projection, the hidden norms as the vendored code computed them, the
+    /// head norms (`burn_kquant::rms_norm`) then the rotation (`rotary_encoding`), and the
+    /// grouped matmul/softmax/matmul for a single query. Only tests build it, to hold the
+    /// fused kernels to what they replace.
+    #[cfg(test)]
+    Composed,
+}
+
+impl Kernels {
+    /// Whether these are [`Kernels::Composed`]: never outside tests.
+    pub(crate) fn composed(self) -> bool {
+        match self {
+            Kernels::Fused => false,
+            #[cfg(test)]
+            Kernels::Composed => true,
+        }
+    }
+}
+
+/// Which of the talker's and the code predictor's matrices a load keeps as Q4_K and Q6_K
+/// blocks on `device`: on every GPU, where `burn-kquant`'s kernels run, as
+/// `QWEN_TTS_WEIGHTS` says, Q4_K_M by default (see [`quantization::Precision::parse`]);
+/// `QWEN_TTS_WEIGHTS=dense` keeps every weight dense, as a CPU always does.
+pub(crate) fn precision(device: &burn::prelude::Device) -> Result<quantization::Precision, String> {
+    if !burn_kquant::available(device) {
+        return Ok(quantization::Precision::DENSE);
+    }
+    let spec = std::env::var("QWEN_TTS_WEIGHTS").unwrap_or_default();
+    quantization::Precision::parse(&spec).map_err(|err| format!("QWEN_TTS_WEIGHTS: {err}"))
+}
 
 /// The configuration of every linear layer of this example: the weight keeps the column-major,
 /// `[d_output, d_input]` layout of the checkpoints.
@@ -113,10 +156,14 @@ pub(crate) fn linear_config(d_input: usize, d_output: usize) -> LinearConfig {
 pub(crate) struct ReadCounter(pub Arc<AtomicU64>);
 
 impl ModuleAdapter for ReadCounter {
-    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
+    fn adapt(&self, tensor: StoreTensor, _ctx: ModuleContext<'_>) -> StoreTensor {
         let read = Arc::clone(&self.0);
         let bytes = tensor.byte_len() as u64;
-        let (name, dtype, shape) = (tensor.name.clone(), tensor.dtype, tensor.shape.clone());
+        let (name, dtype, shape) = (
+            tensor.name().to_string(),
+            tensor.dtype(),
+            tensor.shape().into(),
+        );
         bridge::map_data(tensor, name, dtype, shape, move |data| {
             read.fetch_add(bytes, Ordering::Relaxed);
             data
@@ -143,11 +190,11 @@ pub(crate) struct HalfCast {
 }
 
 impl ModuleAdapter for HalfCast {
-    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
-        if self.target != DType::F16 || tensor.dtype != DType::BF16 {
+    fn adapt(&self, tensor: StoreTensor, _ctx: ModuleContext<'_>) -> StoreTensor {
+        if self.target != DType::F16 || tensor.dtype() != DType::BF16 {
             return tensor;
         }
-        let (name, shape) = (tensor.name.clone(), tensor.shape.clone());
+        let (name, shape) = (tensor.name().to_string(), tensor.shape().into());
         bridge::map_data(tensor, name, DType::F16, shape, |data| bf16_to_f16(&data))
     }
 
@@ -223,21 +270,22 @@ impl CheckpointAdapter {
 }
 
 impl ModuleAdapter for CheckpointAdapter {
-    fn adapt(&self, mut tensor: PackTensor, ctx: ModuleContext<'_>) -> PackTensor {
+    fn adapt(&self, mut tensor: StoreTensor, ctx: ModuleContext<'_>) -> StoreTensor {
         let Some(module_type) = ctx.module_type() else {
             return tensor;
         };
         if !Self::is_normalization_layer(module_type) {
             return tensor;
         }
-        let start = tensor.name.rfind('.').map_or(0, |dot| dot + 1);
-        let renamed = match &tensor.name[start..] {
+        let name = tensor.name();
+        let start = name.rfind('.').map_or(0, |dot| dot + 1);
+        let renamed = match &name[start..] {
             "weight" => "gamma",
             "bias" => "beta",
             _ => return tensor,
         };
-        tensor.name.truncate(start);
-        tensor.name.push_str(renamed);
+        let renamed = format!("{}{renamed}", &name[..start]);
+        tensor.set_name(renamed);
         tensor
     }
 
@@ -270,16 +318,21 @@ pub(crate) fn check_apply_result(
         let errors: Vec<String> = result.errors.iter().map(|e| e.to_string()).collect();
         return Err(format!("{name}: {}", errors.join(", ")));
     }
-    if !result.missing.is_empty() {
-        let missing: Vec<&str> = result
-            .missing
-            .iter()
+    // The blocks of a projection are made as the model is built, never read by the store.
+    let missing: Vec<_> = result
+        .missing
+        .iter()
+        .filter(|(path, _)| !path.ends_with(".blocks"))
+        .collect();
+    if !missing.is_empty() {
+        let count = missing.len();
+        let missing: Vec<&str> = missing
+            .into_iter()
             .take(5)
             .map(|(path, _)| path.as_str())
             .collect();
         return Err(format!(
-            "{name}: {} parameters were not found in the checkpoint, e.g. {missing:?}",
-            result.missing.len()
+            "{name}: {count} parameters were not found in the checkpoint, e.g. {missing:?}"
         ));
     }
     Ok(())
@@ -292,6 +345,46 @@ pub(crate) fn test_device() -> burn::prelude::Device {
     return burn::prelude::Device::cuda(0);
     #[cfg(not(feature = "cuda"))]
     burn::prelude::Device::default()
+}
+
+/// The samples of a reference recording for the GGUF checks: `QWEN_TTS_TEST_REFERENCE`, a
+/// canonical 16-bit mono WAV at 24 kHz, or, without one, two seconds of a vowel-like tone.
+#[cfg(test)]
+pub(crate) fn test_reference() -> Vec<f32> {
+    let Ok(path) = std::env::var("QWEN_TTS_TEST_REFERENCE") else {
+        return (0..48_000_u16)
+            .map(|i| {
+                let t = f32::from(i) / 24_000.;
+                let pitch = 140. + 20. * (t * 3.).sin();
+                (1..8_u8)
+                    .map(|h| {
+                        (std::f32::consts::TAU * pitch * f32::from(h) * t).sin() / f32::from(h)
+                    })
+                    .sum::<f32>()
+                    * 0.1
+            })
+            .collect();
+    };
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    assert_eq!(
+        u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+        24_000,
+        "{path} is not at 24 kHz"
+    );
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &bytes[at..at + 4] == b"data" {
+            return bytes[at + 8..(at + 8 + len).min(bytes.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
+                .collect();
+        }
+        at += 8 + len + (len & 1);
+    }
+    panic!("{path} has no data chunk");
 }
 
 #[cfg(test)]

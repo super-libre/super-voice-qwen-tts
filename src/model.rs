@@ -105,6 +105,49 @@ const WARM_UP_LENGTHS: [usize; 5] = [60, 150, 260, 370, 480];
 /// length above.
 const DEEP_WARM_UP_FRAMES: usize = 375;
 
+/// Prompt lengths, in positions, the warm-up runs the talker's prefix pass at,
+/// beyond the ones the ladder's prompts reach.
+///
+/// A prompt is the text, and around it a description or instructions, a
+/// cloned voice's reference, the chat template: a short sentence in a
+/// speaker's voice is a dozen positions, and a long one with a voice description, or a
+/// clone's thirty-second reference, several hundred. The kernels are tuned per
+/// power of two of that length, so these are the powers of two the ladder's
+/// English prompts miss, up to the longest a request can make: five hundred
+/// characters of a language with a token a character, behind a description.
+const WARM_UP_PREFIX_ROWS: [usize; 5] = [16, 32, 256, 512, 1024];
+
+/// Sizes of the talker's cache the warm-up decodes a few frames at.
+///
+/// The decode step attends over the whole cache, so its kernels are tuned per
+/// size, and the cache is sized from the prompt and doubles as the generation
+/// outgrows it: 512 positions holds the ladder's prompts, 1024 a long prompt
+/// or a long utterance, 2048 both. Past that is two minutes of speech, which
+/// one request's text does not reach.
+const WARM_UP_CAPACITIES: [usize; 2] = [1024, 2048];
+
+/// Frames the warm-up decodes at each of [`WARM_UP_CAPACITIES`]: enough for
+/// the step to run, captured, more than once.
+const CAPACITY_WARM_UP_FRAMES: usize = 3;
+
+/// The cloned voices a checkpoint that clones warms up with as an in-context
+/// example, as `(seconds of reference, characters of text)`.
+///
+/// A voice registered with its transcript is spoken by continuing its
+/// recording: the prompt holds the reference's codec frames, and its
+/// transcript is read before the text, so the prefix pass takes its length
+/// from the recording and the text's projection from both texts. A recording
+/// is up to `clone_ref_seconds`, thirty, and these span the powers of two
+/// that makes of both, at the lengths of text the ladder runs. Their frames
+/// are invented, as the warm-up's voice is, so the codec's encoder, which a
+/// real recording's length keys, is still tuned when one is registered.
+const ICL_WARM_UP: [(usize, usize); 5] = [(6, 60), (10, 480), (20, 480), (30, 60), (30, 480)];
+
+/// Characters of transcript per second of a cloned voice's recording, for
+/// the invented transcripts of [`ICL_WARM_UP`]: about what reading aloud
+/// makes.
+const ICL_WARM_UP_CHARS_PER_SECOND: usize = 15;
+
 /// The id the warm-up registers its invented voice under.
 ///
 /// Not a uuid, so it cannot collide with one the daemon sends: the daemon's
@@ -425,8 +468,8 @@ impl std::fmt::Debug for QwenTts {
 /// One build serves one accelerator: Burn's backends are cargo features, and
 /// the asset that carries this binary declares the matching `accel`. The
 /// constant is what `GET /v1/status` reports and what the mismatch warning in
-/// [`select_device`] compares against.
-const BUILT_FOR: &str = if cfg!(feature = "cuda") {
+/// [`select_device`] compares against, and what `--built-for` prints.
+pub const BUILT_FOR: &str = if cfg!(feature = "cuda") {
     "cuda"
 } else if cfg!(feature = "rocm") {
     "rocm"
@@ -487,8 +530,14 @@ const BUILD_LAYERS: usize = 2;
 /// kernel cached.
 fn warm_up_work(phase: Phase) -> u64 {
     let ladder = WARM_UP_LENGTHS.len() * (STREAM_CHUNK_FRAMES + 1);
+    // The cloned voices' rungs only count for a checkpoint that clones; one
+    // that does not ends its step that much early.
+    let lengths = WARM_UP_PREFIX_ROWS.len()
+        + (WARM_UP_CAPACITIES.len() + ICL_WARM_UP.len()) * (CAPACITY_WARM_UP_FRAMES + 1);
     match phase {
-        Phase::InitialSetup => WARM_UP_CACHE_ENTRIES + (ladder + DEEP_WARM_UP_FRAMES + 1) as u64,
+        Phase::InitialSetup => {
+            WARM_UP_CACHE_ENTRIES + (ladder + lengths + DEEP_WARM_UP_FRAMES + 1) as u64
+        }
         Phase::Loading => ladder as u64,
     }
 }
@@ -555,10 +604,7 @@ fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         not(feature = "vulkan"),
         feature = "metal"
     ))]
-    return (
-        Device::metal(burn::prelude::DeviceKind::DefaultDevice),
-        "metal",
-    );
+    return (Device::metal(), "metal");
     #[cfg(all(
         not(feature = "cuda"),
         not(feature = "rocm"),
@@ -607,8 +653,7 @@ fn select_device(requested: Option<&str>) -> (Device, &'static str) {
 /// frozen the first time anything reads it. A backend spawned by an older
 /// daemon gets no such directory and keeps `CubeCL`'s own default.
 pub fn configure_kernel_cache(cache_dir: Option<&Path>) {
-    use burn::cubecl::config::cache::CacheConfig;
-    use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    use burn::cubecl::config::{CacheConfig, CubeClRuntimeConfig, RuntimeConfig};
 
     let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
     config.compilation.cache = true;
@@ -749,7 +794,7 @@ impl QwenTts {
                 step,
                 Measure::warm_up(Arc::clone(&frames), warm_up_work(phase)),
             );
-            let warmed = model.warm_up(&frames);
+            let warmed = model.warm_up(&frames, phase == Phase::InitialSetup);
             // What `WARM_UP_CACHE_ENTRIES` and `warm_up_work` estimate, for
             // checking them against a card they were not measured on.
             log::info!(
@@ -839,7 +884,7 @@ impl QwenTts {
                 dtype,
             )?;
             model.zeroed = true;
-            let warmed = model.warm_up(&frames);
+            let warmed = model.warm_up(&frames, true);
             log::info!(
                 "the kernel build wrote {} kernel-cache entries and generated {} frames, \
                  against {} units expected",
@@ -878,6 +923,13 @@ impl QwenTts {
     ) -> Result<Self> {
         let dir = backend_dir.join("models").join(model_name);
         let checkpoint = Checkpoint::read(&dir)?;
+        // A checkpoint published as GGUF files, the talker and its `mmproj`, when the
+        // directory holds them; its `model.safetensors` otherwise.
+        let gguf_files = crate::qwen3::gguf::files_in(&dir)
+            .with_context(|| format!("listing {}", dir.display()))?;
+        if !gguf_files.is_empty() {
+            return Self::load_gguf(&checkpoint, &gguf_files, model_name, device, phase, tracker);
+        }
         let weights_file = model_file(&dir, "model.safetensors")?;
         let st_weights_file = model_file(&dir, "speech_tokenizer/model.safetensors")?;
 
@@ -903,8 +955,25 @@ impl QwenTts {
 
         let tokenizer = read_tokenizer(&dir)?;
 
-        let talker = Talker::load(&checkpoint.config, &weights_file, dtype, &device, &read)
-            .map_err(|e| anyhow!("building the talker from {}: {e}", weights_file.display()))?;
+        let started = std::time::Instant::now();
+        // The talker's blocks sit beside the compiled kernels, which clearing the cache clears
+        // too: about a gigabyte for the 1.7B checkpoints, which spares each load after the
+        // first the 15 to 20 seconds quantizing them takes.
+        let blocks_dir = CACHE_DIR.get().map(|dir| dir.join("qwen-blocks"));
+        let talker = Talker::load(
+            &checkpoint.config,
+            &weights_file,
+            dtype,
+            &device,
+            &read,
+            blocks_dir.as_deref(),
+        )
+        .map_err(|e| anyhow!("building the talker from {}: {e}", weights_file.display()))?;
+        log::info!(
+            "the talker's weights, {:?}, loaded in {:.1?}",
+            crate::qwen3::precision(&device).map_err(|e| anyhow!(e))?,
+            started.elapsed()
+        );
 
         // The codec runs in f32 whatever the talker's dtype: it is a small part
         // of the compute and the decoder is where audible artefacts would show.
@@ -923,6 +992,74 @@ impl QwenTts {
 
         let model = Self::assemble(
             &checkpoint,
+            talker,
+            speech_tokenizer,
+            tokenizer,
+            model_name,
+            (device, device_name),
+            dtype,
+        )?;
+        log::info!(
+            "loaded: {:?}, {} speakers, {} languages, {} Hz, {} frames/s",
+            model.kind,
+            model.speakers.len(),
+            model.talker.supported_languages().len(),
+            model.sample_rate,
+            model.frames_per_second
+        );
+        Ok(model)
+    }
+
+    /// [`Self::load_weights`] for a checkpoint published as GGUF `files`, see
+    /// [`crate::qwen3::gguf`].
+    fn load_gguf(
+        checkpoint: &Checkpoint,
+        files: &[PathBuf],
+        model_name: &str,
+        device: Option<&str>,
+        phase: Phase,
+        tracker: &Tracker<'_>,
+    ) -> Result<Self> {
+        let dir = files[0].parent().unwrap_or(Path::new("."));
+        let (device, device_name) = select_device(device);
+        let dtype = talker_dtype(&device);
+        log::info!("loading {model_name} on {device_name} ({dtype:?}) from {files:?} ({phase:?})");
+        let read = Arc::new(AtomicU64::new(0));
+        tracker.enter(
+            Step::LoadingWeights,
+            Measure::Bytes {
+                read: Arc::clone(&read),
+                total: crate::qwen3::gguf::GgufCheckpoint::bytes(files)?,
+            },
+        );
+        let tokenizer = read_tokenizer(dir)?;
+        let started = std::time::Instant::now();
+        let source = Arc::new(
+            crate::qwen3::gguf::GgufCheckpoint::open(
+                files,
+                &checkpoint.config,
+                &checkpoint.speech_tokenizer,
+                &read,
+            )
+            .map_err(|e| anyhow!("opening {files:?}: {e}"))?,
+        );
+        let talker = Talker::load_gguf(&checkpoint.config, &source, dtype, &device, &read)
+            .map_err(|e| anyhow!("building the talker from {files:?}: {e}"))?;
+        log::info!(
+            "the talker's weights, {:?} for what the files hold dense, loaded in {:.1?}",
+            crate::qwen3::precision(&device).map_err(|e| anyhow!(e))?,
+            started.elapsed()
+        );
+        // A Base checkpoint's codec encoder, as from safetensors.
+        let speech_tokenizer = SpeechTokenizer::load_gguf(
+            &checkpoint.speech_tokenizer,
+            &source,
+            &device,
+            checkpoint.kind == Kind::Base,
+        )
+        .map_err(|e| anyhow!("building the codec from {files:?}: {e}"))?;
+        let model = Self::assemble(
+            checkpoint,
             talker,
             speech_tokenizer,
             tokenizer,
@@ -1339,7 +1476,7 @@ impl QwenTts {
         should_continue: impl FnMut() -> bool,
         on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
-        self.generate(prepared, MAX_NEW_TOKENS, should_continue, on_audio)
+        self.generate(prepared, MAX_NEW_TOKENS, 0, should_continue, on_audio)
     }
 
     /// Compile and tune the kernels, so the first request does not.
@@ -1369,7 +1506,7 @@ impl QwenTts {
     /// Counts the frames it generates into `frames`, which with the kernels it
     /// compiles and tunes is how its progress is measured, and returns whether
     /// it ran to the end.
-    fn warm_up(&mut self, frames: &AtomicU64) -> bool {
+    fn warm_up(&mut self, frames: &AtomicU64, build: bool) -> bool {
         // A Base checkpoint has no default voice to warm up with — it speaks
         // only in a voice that was registered — so one is invented here, from a
         // few seconds of synthetic sound, and released when the warm-up is
@@ -1396,7 +1533,7 @@ impl QwenTts {
         } else {
             None
         };
-        let warmed = self.warm_up_shapes(scratch, frames);
+        let warmed = self.warm_up_shapes(scratch, frames, build);
         if let Some(voice) = scratch {
             self.forget_voice(voice);
         }
@@ -1406,7 +1543,7 @@ impl QwenTts {
     /// The warm-up itself, conditioned on `cloned` when the checkpoint needs a
     /// voice to speak at all. Counts its frames into `frames` and returns
     /// whether it ran to the end.
-    fn warm_up_shapes(&mut self, cloned: Option<&str>, frames: &AtomicU64) -> bool {
+    fn warm_up_shapes(&mut self, cloned: Option<&str>, frames: &AtomicU64, build: bool) -> bool {
         let voice = match cloned {
             Some(uuid) => Requested::Cloned(uuid),
             None => Requested::Default,
@@ -1432,7 +1569,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= STREAM_CHUNK_FRAMES
             };
-            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, keep_going, |_| true) {
+            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
                 log::warn!("the warm-up failed after {:.1?}: {e:#}", start.elapsed());
                 return false;
             }
@@ -1442,6 +1579,20 @@ impl QwenTts {
             "warmed {} prompt lengths up in {ladder:.1?}",
             WARM_UP_LENGTHS.len()
         );
+        // Only on a load that builds the kernels: what they tune is kept with
+        // the kernels, keyed on this build as the marker that says so is, and
+        // a later load would spend its time reading back shapes a request at
+        // them reads back on its own.
+        if build {
+            if !self.warm_up_lengths(voice, frames) {
+                return false;
+            }
+            if let Some(uuid) = cloned
+                && !self.warm_up_clones(uuid, frames)
+            {
+                return false;
+            }
+        }
         if ladder < DEEP_WARM_UP_THRESHOLD {
             return true;
         }
@@ -1464,7 +1615,7 @@ impl QwenTts {
             frames.fetch_add(1, Ordering::Relaxed);
             generated <= DEEP_WARM_UP_FRAMES
         };
-        let outcome = self.generate(&prepared, MAX_NEW_TOKENS, keep_going, |_| true);
+        let outcome = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true);
         match outcome {
             // The frame count says which of the two ended it, and a count well
             // under the cap means this pass warmed nothing it was meant to.
@@ -1482,18 +1633,140 @@ impl QwenTts {
         }
     }
 
+    /// The prompt lengths and cache sizes the ladder's prompts do not reach:
+    /// the prefix pass at each of [`WARM_UP_PREFIX_ROWS`], then a few frames
+    /// at each of [`WARM_UP_CAPACITIES`]. The talker's step goes after, for
+    /// the next request to size its cache from its own prompt. Counts its work
+    /// into `frames` and returns whether it ran to the end.
+    fn warm_up_lengths(&mut self, voice: Requested<'_>, frames: &AtomicU64) -> bool {
+        let start = std::time::Instant::now();
+        let generation = GenerationConfig::default();
+        for rows in WARM_UP_PREFIX_ROWS {
+            self.talker.warm_up_prefix(rows, &generation);
+            frames.fetch_add(1, Ordering::Relaxed);
+        }
+        let text: String = WARM_UP_TEXT.chars().take(WARM_UP_LENGTHS[0]).collect();
+        let prepared = match self.prepare(&text, voice, None, Some("en"), None, None) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("skipping the rest of the warm-up: {e}");
+                return false;
+            }
+        };
+        for capacity in WARM_UP_CAPACITIES {
+            // A cache already larger would be kept, see `prepare_talker`.
+            self.talker.release_talker();
+            let mut generated = 0_usize;
+            let keep_going = || {
+                generated += 1;
+                frames.fetch_add(1, Ordering::Relaxed);
+                generated <= CAPACITY_WARM_UP_FRAMES
+            };
+            let outcome = self.generate(&prepared, MAX_NEW_TOKENS, capacity, keep_going, |_| true);
+            if let Err(e) = outcome {
+                log::warn!("the warm-up failed at a cache of {capacity}: {e:#}");
+                self.talker.release_talker();
+                return false;
+            }
+        }
+        self.talker.release_talker();
+        log::info!(
+            "warmed {} prompt lengths and {} cache sizes up in {:.1?}",
+            WARM_UP_PREFIX_ROWS.len(),
+            WARM_UP_CAPACITIES.len(),
+            start.elapsed()
+        );
+        true
+    }
+
+    /// Generations in the voice `uuid` with an invented recording and
+    /// transcript as its in-context example, at each of [`ICL_WARM_UP`]: what
+    /// a voice registered with its transcript runs that one registered
+    /// without does not. The voice goes back to having none after. Counts its
+    /// frames into `frames` and returns whether it ran to the end.
+    fn warm_up_clones(&mut self, uuid: &str, frames: &AtomicU64) -> bool {
+        let start = std::time::Instant::now();
+        let groups = self.talker.num_code_groups();
+        let mut warmed = true;
+        for (seconds, length) in ICL_WARM_UP {
+            let transcript: String = WARM_UP_TEXT
+                .chars()
+                .take(seconds * ICL_WARM_UP_CHARS_PER_SECOND)
+                .collect();
+            let ref_ids = match self
+                .tokenizer
+                .encode(prompt::reference_text(&transcript), false)
+            {
+                Ok(e) => e.get_ids().to_vec(),
+                Err(e) => {
+                    log::warn!("skipping the cloned voices' warm-up: {e}");
+                    warmed = false;
+                    break;
+                }
+            };
+            // Whole frames of codec code 0: only how many there are matters.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let ref_frames = (seconds as f64 * self.frames_per_second).round() as usize;
+            let Some(voice) = self.voices.get_mut(uuid) else {
+                warmed = false;
+                break;
+            };
+            voice.icl = Some((ref_ids, vec![0; ref_frames * groups]));
+            let text: String = WARM_UP_TEXT.chars().take(length).collect();
+            let prepared =
+                match self.prepare(&text, Requested::Cloned(uuid), None, Some("en"), None, None) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log::warn!("skipping the cloned voices' warm-up: {e}");
+                        warmed = false;
+                        break;
+                    }
+                };
+            let mut generated = 0_usize;
+            let keep_going = || {
+                generated += 1;
+                frames.fetch_add(1, Ordering::Relaxed);
+                generated <= CAPACITY_WARM_UP_FRAMES
+            };
+            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
+                log::warn!("the warm-up failed cloning from {seconds}s: {e:#}");
+                warmed = false;
+                break;
+            }
+        }
+        if let Some(voice) = self.voices.get_mut(uuid) {
+            voice.icl = None;
+        }
+        self.talker.release_talker();
+        if warmed {
+            log::info!(
+                "warmed {} cloned voices up in {:.1?}",
+                ICL_WARM_UP.len(),
+                start.elapsed()
+            );
+        }
+        warmed
+    }
+
     /// The generation both [`Self::synthesize`] and [`Self::warm_up`] run, with
-    /// the frame cap as the only difference between them.
+    /// the frame cap and the least cache size, see
+    /// [`GenerationConfig::min_capacity`], as the only differences between them.
     fn generate(
         &mut self,
         prepared: &Prepared,
         max_new_tokens: usize,
+        min_capacity: usize,
         mut should_continue: impl FnMut() -> bool,
         mut on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
         let mut generation = GenerationConfig {
             max_new_tokens,
             seed: fresh_seed(),
+            min_capacity,
             ..Default::default()
         };
         // Only the talker's own sampling. The code predictor draws the codec's
@@ -1515,7 +1788,50 @@ impl QwenTts {
             voices: registry,
             ..
         } = self;
+        let mut decoder = ChunkDecoder::new(speech_tokenizer);
 
+        let mut stopped = false;
+        let frames = Self::generate_frames(talker, registry, prepared, &generation, |frame| {
+            if !should_continue() {
+                stopped = true;
+                return ControlFlow::Break(());
+            }
+            if let Some(pcm) = decoder.push(frame)
+                && !on_audio(&pcm)
+            {
+                stopped = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })?;
+        log::info!(
+            "generated {} frames ({:.1}s) from seed {:#x}",
+            frames.len(),
+            seconds_of(frames.len(), frames_per_second),
+            generation.seed
+        );
+        if stopped {
+            return Ok(Outcome::Stopped);
+        }
+
+        // Whatever is left over from the last full chunk.
+        if let Some(pcm) = decoder.flush()
+            && !on_audio(&pcm)
+        {
+            return Ok(Outcome::Stopped);
+        }
+        Ok(Outcome::Finished)
+    }
+
+    /// The talker's frames for `prepared`, generated as `generation` says and each handed to
+    /// `on_frame` as soon as it is available: [`Self::generate`] up to the codec.
+    fn generate_frames(
+        talker: &mut Talker,
+        registry: &HashMap<String, RegisteredVoice>,
+        prepared: &Prepared,
+        generation: &GenerationConfig,
+        on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
+    ) -> Result<Vec<Vec<u32>>> {
         let cloned = match &prepared.voice {
             Conditioning::Cloned(uuid) => registry.get(uuid),
             _ => None,
@@ -1545,41 +1861,9 @@ impl QwenTts {
             // this port follows it.
             non_streaming_mode: cloned.is_none(),
         };
-        let mut decoder = ChunkDecoder::new(speech_tokenizer);
-
-        let mut stopped = false;
-        let frames = talker
-            .generate_with_callback(&prompt, &generation, |frame| {
-                if !should_continue() {
-                    stopped = true;
-                    return ControlFlow::Break(());
-                }
-                if let Some(pcm) = decoder.push(frame)
-                    && !on_audio(&pcm)
-                {
-                    stopped = true;
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(|e| anyhow!("generating speech: {e}"))?;
-        log::info!(
-            "generated {} frames ({:.1}s) from seed {:#x}",
-            frames.len(),
-            seconds_of(frames.len(), frames_per_second),
-            generation.seed
-        );
-        if stopped {
-            return Ok(Outcome::Stopped);
-        }
-
-        // Whatever is left over from the last full chunk.
-        if let Some(pcm) = decoder.flush()
-            && !on_audio(&pcm)
-        {
-            return Ok(Outcome::Stopped);
-        }
-        Ok(Outcome::Finished)
+        talker
+            .generate_with_callback(&prompt, generation, on_frame)
+            .map_err(|e| anyhow!("generating speech: {e}"))
     }
 }
 
@@ -1804,6 +2088,252 @@ fn conditioning_for(
 mod tests {
     use super::*;
     use crate::qwen3::sampling::Sampling;
+
+    /// The speech of a canonical 24 kHz mono s16le WAV, as floats.
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "wgpu"
+    ))]
+    fn wav_samples(path: &Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut at = 12;
+        while at + 8 <= bytes.len() {
+            let id = &bytes[at..at + 4];
+            let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            if id == b"data" {
+                return bytes[at + 8..(at + 8 + len).min(bytes.len())]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
+                    .collect();
+            }
+            at += 8 + len + (len & 1);
+        }
+        panic!("{} holds no data chunk", path.display())
+    }
+
+    /// The captured passes give the codes the plain ones do, token for token, the talker's
+    /// first codes and the code predictor's alike: each of the two captured alone, then both,
+    /// against neither, on a few sentences and seeds of the real checkpoint. Run it on a GPU:
+    ///
+    /// ```text
+    /// QWEN_TTS_TEST_BACKEND=<backend dir> QWEN_TTS_TEST_MODEL=qwen3-tts-0.6b-base \
+    /// QWEN_TTS_TEST_CACHE=<kernel cache dir> \
+    /// QWEN_TTS_TEST_REF=<24 kHz mono WAV> QWEN_TTS_TEST_REF_TEXT='<its transcript>' \
+    /// cargo test --release -- --ignored --test-threads=1 captured_passes_match_plain_ones
+    /// ```
+    ///
+    /// A Base checkpoint clones the voice of `QWEN_TTS_TEST_REF`; another speaks in its default
+    /// voice. `QWEN_TTS_TEST_FRAMES` caps every generation, 150 frames by default.
+    #[cfg(any(
+        feature = "cuda",
+        feature = "rocm",
+        feature = "metal",
+        feature = "vulkan",
+        feature = "wgpu"
+    ))]
+    #[test]
+    #[ignore = "needs a GPU and a checkpoint"]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one end-to-end comparison, read top to bottom"
+    )]
+    fn captured_passes_match_plain_ones() {
+        let var = |name: &str| std::env::var(name).ok();
+        let (Some(backend), Some(name)) =
+            (var("QWEN_TTS_TEST_BACKEND"), var("QWEN_TTS_TEST_MODEL"))
+        else {
+            panic!("QWEN_TTS_TEST_BACKEND and QWEN_TTS_TEST_MODEL are not set");
+        };
+        let _ = env_logger::builder().is_test(true).try_init();
+        configure_kernel_cache(var("QWEN_TTS_TEST_CACHE").as_deref().map(Path::new));
+        let frames_cap: usize = var("QWEN_TTS_TEST_FRAMES").map_or(150, |n| n.parse().unwrap());
+        let started = std::time::Instant::now();
+        let mut model = QwenTts::load(Path::new(&backend), &name, None, &|_| {}).unwrap();
+        eprintln!("loaded {name} in {:.1?}", started.elapsed());
+        let voice = if model.clones_voices() {
+            let reference =
+                var("QWEN_TTS_TEST_REF").expect("a Base checkpoint needs QWEN_TTS_TEST_REF");
+            let samples = wav_samples(Path::new(&reference));
+            let transcript = var("QWEN_TTS_TEST_REF_TEXT");
+            model
+                .register_voice(
+                    "00000000-0000-0000-0000-000000000001",
+                    transcript.as_deref(),
+                    &samples,
+                )
+                .unwrap();
+            Requested::Cloned("00000000-0000-0000-0000-000000000001")
+        } else {
+            Requested::Default
+        };
+        let sentences = [
+            "Hello there, how are you doing today?",
+            "The meeting has been moved to nine thirty tomorrow morning.",
+            "She sells sea shells by the sea shore.",
+        ];
+        let seeds = [1234_u64, 42];
+        let mut mismatches = Vec::new();
+        for text in sentences {
+            let prepared = model
+                .prepare(text, voice, None, Some("en"), None, None)
+                .unwrap();
+            for seed in seeds {
+                let generation = GenerationConfig {
+                    max_new_tokens: frames_cap,
+                    seed,
+                    ..Default::default()
+                };
+                let mut runs = Vec::new();
+                // Neither captured first, twice: the second is the reference the others are
+                // held to. The first run of a prompt meets new shapes, and while the autotune
+                // tunes one it may compute with a kernel it does not end up choosing, whose
+                // rounding differs; the second runs the kernels every later run does.
+                for (talker, code_predictor) in [
+                    (false, false),
+                    (false, false),
+                    (true, false),
+                    (false, true),
+                    (true, true),
+                ] {
+                    model.talker.set_graphs(talker, code_predictor);
+                    let started = std::time::Instant::now();
+                    let frames = QwenTts::generate_frames(
+                        &mut model.talker,
+                        &model.voices,
+                        &prepared,
+                        &generation,
+                        |_| ControlFlow::Continue(()),
+                    )
+                    .unwrap();
+                    let per_frame = started.elapsed() / u32::try_from(frames.len().max(1)).unwrap();
+                    eprintln!(
+                        "{text:?} seed {seed} graphs talker {talker} code predictor {code_predictor}: \
+                         {} frames{}, {per_frame:.1?} a frame (hardware: talker {:?}, code \
+                         predictor {:?})",
+                        frames.len(),
+                        if frames.len() == frames_cap {
+                            " (the cap, no end of speech)"
+                        } else {
+                            ""
+                        },
+                        model.talker.talker_graph_is_hardware(),
+                        model.talker.code_predictor_graph_is_hardware(),
+                    );
+                    runs.push(((talker, code_predictor), frames));
+                }
+                let (_, first_plain) = &runs[0];
+                let (_, plain) = &runs[1];
+                eprintln!(
+                    "{text:?} seed {seed}: the first plain run {} the second",
+                    if first_plain == plain {
+                        "matches"
+                    } else {
+                        "differs from"
+                    }
+                );
+                for ((talker, code_predictor), frames) in &runs[2..] {
+                    if frames != plain {
+                        let first = plain
+                            .iter()
+                            .zip(frames)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(plain.len().min(frames.len()));
+                        let column = |frames: &Vec<Vec<u32>>| frames.get(first).cloned();
+                        mismatches.push(format!(
+                            "{text:?} seed {seed} graphs talker {talker} code predictor \
+                             {code_predictor}: {} frames against {}, first differing frame \
+                             {first}: {:?} against {:?}",
+                            frames.len(),
+                            plain.len(),
+                            column(frames),
+                            column(plain),
+                        ));
+                    }
+                }
+            }
+        }
+        model.talker.set_graphs(true, true);
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// A checkpoint (`QWEN_TTS_TEST_BACKEND`, `QWEN_TTS_TEST_MODEL`) says
+    /// `QWEN_TTS_TEST_TEXT` in its default voice, from seed `QWEN_TTS_SEED` (1234 if unset),
+    /// into the 24 kHz mono s16le WAV `QWEN_TTS_TEST_WAV`, for an ear or a speech recognizer to
+    /// check: a GGUF checkpoint's mapping, say. Runs on any backend.
+    #[test]
+    #[ignore = "needs a checkpoint"]
+    fn a_checkpoint_speaks_into_a_wav() {
+        let var = |name: &str| std::env::var(name).ok();
+        let (Some(backend), Some(name), Some(wav)) = (
+            var("QWEN_TTS_TEST_BACKEND"),
+            var("QWEN_TTS_TEST_MODEL"),
+            var("QWEN_TTS_TEST_WAV"),
+        ) else {
+            panic!("QWEN_TTS_TEST_BACKEND, QWEN_TTS_TEST_MODEL and QWEN_TTS_TEST_WAV are not set");
+        };
+        let _ = env_logger::builder().is_test(true).try_init();
+        let text = var("QWEN_TTS_TEST_TEXT")
+            .unwrap_or_else(|| "The quick brown fox jumps over the lazy dog.".to_string());
+        let seed = var("QWEN_TTS_SEED").map_or(1234, |s| s.parse().unwrap());
+        let started = std::time::Instant::now();
+        // The weights only: a CPU would take minutes over the warm-up, which changes nothing
+        // in what a generation computes.
+        let sink = |_| {};
+        let tracker = Tracker::new(Phase::Loading, &sink);
+        let mut model =
+            QwenTts::load_weights(Path::new(&backend), &name, None, Phase::Loading, &tracker)
+                .unwrap();
+        eprintln!("loaded {name} in {:.1?}", started.elapsed());
+        let prepared = model
+            .prepare(&text, Requested::Default, None, Some("en"), None, None)
+            .unwrap();
+        let generation = GenerationConfig {
+            max_new_tokens: 400,
+            seed,
+            ..Default::default()
+        };
+        let frames = QwenTts::generate_frames(
+            &mut model.talker,
+            &model.voices,
+            &prepared,
+            &generation,
+            |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let codes: Vec<u32> = frames.concat();
+        let pcm = model.speech_tokenizer.decode(&codes, 300, 25);
+        eprintln!(
+            "{} frames, {:.2} s of audio, in {:.1?}",
+            frames.len(),
+            f64::from(u32::try_from(pcm.len()).unwrap()) / 24_000.0,
+            started.elapsed()
+        );
+        let mut bytes = Vec::with_capacity(44 + 2 * pcm.len());
+        let data = u32::try_from(2 * pcm.len()).unwrap();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + data).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(24_000u32.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(data.to_le_bytes());
+        for sample in pcm {
+            #[allow(clippy::cast_possible_truncation)]
+            let sample = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            bytes.extend(sample.to_le_bytes());
+        }
+        std::fs::write(&wav, bytes).unwrap();
+    }
 
     /// The talker cannot outrun the daemon's 32 MiB cap on one response: at
     /// 24 kHz mono s16le, the longest utterance it may generate must stay

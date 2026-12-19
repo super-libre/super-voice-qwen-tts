@@ -47,8 +47,37 @@ const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
 /// goes. Absent when an older daemon spawned this backend.
 const ENV_CACHE_DIR: &str = "SUPER_VOICE_BACKEND_CACHE_DIR";
 
+fn main() -> Result<()> {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
+        // Safety: no other thread exists yet; the runtime starts in `run`.
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
+    }
+    run()
+}
+
+/// The backend itself, on Tokio's runtime.
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    // The manifest has no `wgpu`: it runs on Vulkan on Linux and on Metal on
+    // macOS, and elsewhere on an API this build cannot name.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        let accel = match model::BUILT_FOR {
+            "wgpu" if cfg!(target_os = "linux") => "vulkan",
+            "wgpu" if cfg!(target_os = "macos") => "metal",
+            "wgpu" => anyhow::bail!("this `wgpu` build runs on no accelerator the manifest names"),
+            accel => accel,
+        };
+        println!("{accel}");
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler, pliron, logs its whole IR after every pass at
     // `info`, which is the level the daemon runs backends at, so a cold load on
     // an AMD card would flood the log. `RUST_LOG` still turns it back on, as

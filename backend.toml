@@ -15,7 +15,7 @@
     id = "app.super-voice.qwen-tts"
     source = "github.com/super-libre/super-voice-qwen-tts"
     name = "Qwen TTS"
-    version = "0.1.0"
+    version = "0.2.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-qwen-tts"
     product = "super-voice"
@@ -148,10 +148,12 @@
     # selects them through the speaker (`dylan`, `eric`), not the language.
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    # The weights (1.8 GB) plus the codec (0.7 GB) in bf16, with room for the
-    # KV cache of a long utterance. Deliberately conservative: the daemon uses
-    # this to decide whether a GPU can hold the model at all.
-    estimated_vram_bytes = 3758096384
+    # From the GGUF files: the talker's Q4_K/Q6_K blocks, the code predictor
+    # and the codec. Measured on an AMD BC-250 (Vulkan), 1.4 GiB idle and a
+    # 1.9 GiB peak while speaking; this adds about 45% for other drivers and
+    # long utterances. Deliberately conservative: the daemon uses this to
+    # decide whether a GPU can hold the model at all.
+    estimated_vram_bytes = 2952790016
     # The talker puts the whole text in its prefix and generates until it emits
     # end-of-speech, so a chunk this size is about half a minute of speech —
     # well inside the 164-second cap in src/model.rs.
@@ -168,14 +170,19 @@
         "models/qwen3-tts-0.6b-custom-voice/tokenizer.json"
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/config.json", destination = "models/qwen3-tts-0.6b-custom-voice/config.json", sha256 = "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/model.safetensors", destination = "models/qwen3-tts-0.6b-custom-voice/model.safetensors", sha256 = "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/config.json", destination = "models/qwen3-tts-0.6b-custom-voice/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors", destination = "models/qwen3-tts-0.6b-custom-voice/speech_tokenizer/model.safetensors", sha256 = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/85e237c12c027371202489a0ec509ded67b5e4b5/config.json", destination = "models/qwen3-tts-0.6b-custom-voice/config.json", sha256 = "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455" },
+        # The weights, as llama.cpp GGUF files converted from the checkpoint
+        # above and published under `super-libre` (see src/qwen3/gguf.rs and
+        # NOTICE): the talker in Q4_K_M, Q4_K with Q6_K where llama.cpp's mix
+        # puts it, and its `mmproj`, the code predictor and the codec's
+        # decoder in bf16. The config files above are still read.
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/resolve/c6811c20a63867038f0cda17ef2db6909a743964/Qwen3-TTS-12Hz-0.6B-CustomVoice-Q4_K_M.gguf", destination = "models/qwen3-tts-0.6b-custom-voice/Qwen3-TTS-12Hz-0.6B-CustomVoice-Q4_K_M.gguf", sha256 = "3e613240639925654d4d1463aff4935d1b5f48c3501d4e8d1deca7b047e264b9" },
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/resolve/c6811c20a63867038f0cda17ef2db6909a743964/mmproj-Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16.gguf", destination = "models/qwen3-tts-0.6b-custom-voice/mmproj-Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16.gguf", sha256 = "ca81d42b9781a7138fb2ab0170725c29bf5ebbe09c9eb052a8be26e2efe51f77" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/85e237c12c027371202489a0ec509ded67b5e4b5/speech_tokenizer/config.json", destination = "models/qwen3-tts-0.6b-custom-voice/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
         # The TTS repositories ship `vocab.json` and `merges.txt` but no
         # assembled `tokenizer.json`, and the vocabulary is Qwen3's own — which
         # is why the reference candle example reads it from `Qwen/Qwen3-0.6B`.
-        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json", destination = "models/qwen3-tts-0.6b-custom-voice/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json", destination = "models/qwen3-tts-0.6b-custom-voice/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
     ]
 
     [[models.voices]]
@@ -244,8 +251,9 @@
     primary_language = "en"
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    # 3.8 GB of weights plus the 0.7 GB codec, in bf16, with KV-cache headroom.
-    estimated_vram_bytes = 6442450944
+    # From the GGUF files. Measured on an AMD BC-250 (Vulkan), 2.0 GiB idle and
+    # a 2.5 GiB peak while speaking, plus about 40% headroom.
+    estimated_vram_bytes = 3758096384
     max_input_chars = 500
     output_sample_rate = 24000
     default_voice = "ryan"
@@ -258,11 +266,16 @@
         "models/qwen3-tts-1.7b-custom-voice/tokenizer.json"
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/main/config.json", destination = "models/qwen3-tts-1.7b-custom-voice/config.json", sha256 = "17a07f527a1c25ea30b4e023a184482a23d3e279d697b1dc81b1bde498d29cf9" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/main/model.safetensors", destination = "models/qwen3-tts-1.7b-custom-voice/model.safetensors", sha256 = "38b1d5971bdbd982b561cccec982669a53b0537c3cf5e9bd4778ed07bb2f5137" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/main/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-custom-voice/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors", destination = "models/qwen3-tts-1.7b-custom-voice/speech_tokenizer/model.safetensors", sha256 = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258" },
-        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json", destination = "models/qwen3-tts-1.7b-custom-voice/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/0c0e3051f131929182e2c023b9537f8b1c68adfe/config.json", destination = "models/qwen3-tts-1.7b-custom-voice/config.json", sha256 = "17a07f527a1c25ea30b4e023a184482a23d3e279d697b1dc81b1bde498d29cf9" },
+        # The weights, as llama.cpp GGUF files converted from the checkpoint
+        # above and published under `super-libre` (see src/qwen3/gguf.rs and
+        # NOTICE): the talker in Q4_K_M, Q4_K with Q6_K where llama.cpp's mix
+        # puts it, and its `mmproj`, the code predictor and the codec's
+        # decoder in bf16. The config files above are still read.
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/resolve/7777c8ae2b485fbd93ae9f10b8238c0e1a58aeab/Qwen3-TTS-12Hz-1.7B-CustomVoice-Q4_K_M.gguf", destination = "models/qwen3-tts-1.7b-custom-voice/Qwen3-TTS-12Hz-1.7B-CustomVoice-Q4_K_M.gguf", sha256 = "3c4d9e55a7834226431def578b087bd8760ee27824909ab5203ba04893c4c544" },
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/resolve/7777c8ae2b485fbd93ae9f10b8238c0e1a58aeab/mmproj-Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16.gguf", destination = "models/qwen3-tts-1.7b-custom-voice/mmproj-Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16.gguf", sha256 = "f68990fd76bf17fd67c8bbf388b91fc03a918e8708335565bf983d1634cab5a8" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/resolve/0c0e3051f131929182e2c023b9537f8b1c68adfe/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-custom-voice/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
+        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json", destination = "models/qwen3-tts-1.7b-custom-voice/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
     ]
 
     [[models.voices]]
@@ -331,7 +344,9 @@
     primary_language = "en"
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    estimated_vram_bytes = 6442450944
+    # The 1.7B CustomVoice checkpoint's estimate: the same talker, code
+    # predictor and codec, so the same GGUF footprint (not measured on its own).
+    estimated_vram_bytes = 3758096384
     max_input_chars = 500
     output_sample_rate = 24000
     # Both kinds. `described` is what the checkpoint actually is — a voice id
@@ -360,11 +375,16 @@
         "models/qwen3-tts-1.7b-voice-design/tokenizer.json"
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/main/config.json", destination = "models/qwen3-tts-1.7b-voice-design/config.json", sha256 = "aecd2cc4c1fe9edef1cb7ca7c401685a43879ad43f3f9e883f1c6760b61731e0" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/main/model.safetensors", destination = "models/qwen3-tts-1.7b-voice-design/model.safetensors", sha256 = "391e8db219f292c515297cdceeb43e4eae67cdde35fa57e79a6a8a532fca0522" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/main/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-voice-design/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/main/speech_tokenizer/model.safetensors", destination = "models/qwen3-tts-1.7b-voice-design/speech_tokenizer/model.safetensors", sha256 = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258" },
-        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json", destination = "models/qwen3-tts-1.7b-voice-design/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/5ecdb67327fd37bb2e042aab12ff7391903235d3/config.json", destination = "models/qwen3-tts-1.7b-voice-design/config.json", sha256 = "aecd2cc4c1fe9edef1cb7ca7c401685a43879ad43f3f9e883f1c6760b61731e0" },
+        # The weights, as llama.cpp GGUF files converted from the checkpoint
+        # above and published under `super-libre` (see src/qwen3/gguf.rs and
+        # NOTICE): the talker in Q4_K_M, Q4_K with Q6_K where llama.cpp's mix
+        # puts it, and its `mmproj`, the code predictor and the codec's
+        # decoder in bf16. The config files above are still read.
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/resolve/364214ed93aec7c4dd2e47a9ec3f60e5ecca7486/Qwen3-TTS-12Hz-1.7B-VoiceDesign-Q4_K_M.gguf", destination = "models/qwen3-tts-1.7b-voice-design/Qwen3-TTS-12Hz-1.7B-VoiceDesign-Q4_K_M.gguf", sha256 = "7998d73328afa34c7c4b27e9680996a415252f64891d1a86d00579063ea1f041" },
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF/resolve/364214ed93aec7c4dd2e47a9ec3f60e5ecca7486/mmproj-Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16.gguf", destination = "models/qwen3-tts-1.7b-voice-design/mmproj-Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16.gguf", sha256 = "56ff6f8a19d3725a64c4468afc22d9cea0cfb33d96d6daaf7a28dfb14d460d95" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/resolve/5ecdb67327fd37bb2e042aab12ff7391903235d3/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-voice-design/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
+        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json", destination = "models/qwen3-tts-1.7b-voice-design/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
     ]
 
     # The twelve pre-made designs. No `language` on any of them: a description
@@ -458,8 +478,10 @@
     primary_language = "en"
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    # Same weights as the CustomVoice checkpoint of this size, plus the codec's
-    # encoder and the speaker encoder — both small next to the talker.
+    # From the GGUF files: the CustomVoice footprint plus the codec's encoder
+    # and the speaker encoder. Measured on an RTX 3090 (Vulkan) cloning a
+    # voice and speaking 30 sentences, a 3.2 GiB peak for the whole process
+    # (2.6 GiB for the model); this adds about 10% for other drivers.
     estimated_vram_bytes = 3758096384
     max_input_chars = 500
     output_sample_rate = 24000
@@ -479,11 +501,17 @@
         "models/qwen3-tts-0.6b-base/tokenizer.json"
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/main/config.json", destination = "models/qwen3-tts-0.6b-base/config.json", sha256 = "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/main/model.safetensors", destination = "models/qwen3-tts-0.6b-base/model.safetensors", sha256 = "180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/main/speech_tokenizer/config.json", destination = "models/qwen3-tts-0.6b-base/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/main/speech_tokenizer/model.safetensors", destination = "models/qwen3-tts-0.6b-base/speech_tokenizer/model.safetensors", sha256 = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258" },
-        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json", destination = "models/qwen3-tts-0.6b-base/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/5d83992436eae1d760afd27aff78a71d676296fc/config.json", destination = "models/qwen3-tts-0.6b-base/config.json", sha256 = "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011" },
+        # The weights, as llama.cpp GGUF files converted from the checkpoint
+        # above and published under `super-libre` (see src/qwen3/gguf.rs and
+        # NOTICE): the talker in Q4_K_M, Q4_K with Q6_K where llama.cpp's mix
+        # puts it, and its `mmproj`, the speaker encoder, the code predictor
+        # and the codec's encoder and decoder in bf16 (f16/f32 where llama.cpp
+        # keeps them). The config files above are still read.
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-Base-GGUF/resolve/efeebc21542e1248b991b9716b91a5be228301df/Qwen3-TTS-12Hz-0.6B-Base-Q4_K_M.gguf", destination = "models/qwen3-tts-0.6b-base/Qwen3-TTS-12Hz-0.6B-Base-Q4_K_M.gguf", sha256 = "f1767a8cb39928cc3012cfebd92ee2501b071a5aeaeae11903774d81aa331480" },
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-Base-GGUF/resolve/efeebc21542e1248b991b9716b91a5be228301df/mmproj-Qwen3-TTS-12Hz-0.6B-Base-bf16.gguf", destination = "models/qwen3-tts-0.6b-base/mmproj-Qwen3-TTS-12Hz-0.6B-Base-bf16.gguf", sha256 = "c9064f17ad63b06db1ef8b94c4ef67b7985d38cb21a3f3c615b95da13eda73e9" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/resolve/5d83992436eae1d760afd27aff78a71d676296fc/speech_tokenizer/config.json", destination = "models/qwen3-tts-0.6b-base/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
+        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json", destination = "models/qwen3-tts-0.6b-base/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
     ]
 
 [[models]]
@@ -493,8 +521,10 @@
     primary_language = "en"
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    # 3.8 GB of weights plus the 0.7 GB codec, in bf16, with KV-cache headroom.
-    estimated_vram_bytes = 6442450944
+    # From the GGUF files. Measured on an RTX 3090 (Vulkan) cloning a voice and
+    # speaking 30 sentences, a 3.8 GiB peak for the whole process (3.4 GiB for
+    # the model); this adds about 18% for other drivers.
+    estimated_vram_bytes = 4831838208
     max_input_chars = 500
     output_sample_rate = 24000
     voice_kinds = ["cloned"]
@@ -505,9 +535,15 @@
         "models/qwen3-tts-1.7b-base/tokenizer.json"
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/main/config.json", destination = "models/qwen3-tts-1.7b-base/config.json", sha256 = "b4f01752d15a488abde3e1ab44723ae4f4b9e68a4037257b098b3737893cc1f9" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/main/model.safetensors", destination = "models/qwen3-tts-1.7b-base/model.safetensors", sha256 = "38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/main/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-base/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
-        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/main/speech_tokenizer/model.safetensors", destination = "models/qwen3-tts-1.7b-base/speech_tokenizer/model.safetensors", sha256 = "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258" },
-        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json", destination = "models/qwen3-tts-1.7b-base/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/fd4b254389122332181a7c3db7f27e918eec64e3/config.json", destination = "models/qwen3-tts-1.7b-base/config.json", sha256 = "b4f01752d15a488abde3e1ab44723ae4f4b9e68a4037257b098b3737893cc1f9" },
+        # The weights, as llama.cpp GGUF files converted from the checkpoint
+        # above and published under `super-libre` (see src/qwen3/gguf.rs and
+        # NOTICE): the talker in Q4_K_M, Q4_K with Q6_K where llama.cpp's mix
+        # puts it, and its `mmproj`, the speaker encoder, the code predictor
+        # and the codec's encoder and decoder in bf16 (f16/f32 where llama.cpp
+        # keeps them). The config files above are still read.
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF/resolve/5d51923072c335defc0c3ba0139d5f84d575bc9b/Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf", destination = "models/qwen3-tts-1.7b-base/Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf", sha256 = "313d29d9a219529acdb7a656745311f0ea532a3b5504f413ae2150ec23a8a691" },
+        { url = "https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF/resolve/5d51923072c335defc0c3ba0139d5f84d575bc9b/mmproj-Qwen3-TTS-12Hz-1.7B-Base-bf16.gguf", destination = "models/qwen3-tts-1.7b-base/mmproj-Qwen3-TTS-12Hz-1.7B-Base-bf16.gguf", sha256 = "7b546af3ea07ee0a0db4233164a34e709a779e3940479217f25533c6ce89f8f2" },
+        { url = "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/resolve/fd4b254389122332181a7c3db7f27e918eec64e3/speech_tokenizer/config.json", destination = "models/qwen3-tts-1.7b-base/speech_tokenizer/config.json", sha256 = "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167" },
+        { url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json", destination = "models/qwen3-tts-1.7b-base/tokenizer.json", sha256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4" },
     ]

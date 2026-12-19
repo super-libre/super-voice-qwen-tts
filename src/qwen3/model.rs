@@ -20,7 +20,12 @@ use burn::prelude::*;
 use burn::tensor::{DType, Distribution, Graph, IndexingUpdateOp, capture};
 use burn_store::{FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, SafetensorsStore};
 
+use crate::qwen3::Kernels;
 use crate::qwen3::config::{Activation, CodePredictorConfig, Config, Dialect, TalkerConfig};
+use crate::qwen3::kquant::{QLinear, Weights};
+use crate::qwen3::quantization::{
+    BlockCache, CheckpointBlocks, Precision, Safetensors, ZeroBlocks,
+};
 use crate::qwen3::sampling::{MASKED, Sampling};
 use crate::qwen3::speaker_encoder::{MelConfig, SpeakerEncoder, mel_spectrogram};
 use crate::qwen3::transformer::{Transformer, TransformerConfig, TransformerState};
@@ -29,10 +34,12 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use burn_std::RuntimeKind;
 
 impl CodePredictorConfig {
     fn transformer_config(&self) -> TransformerConfig {
@@ -132,26 +139,39 @@ struct CodePredictorBackbone {
 #[derive(Module, Debug)]
 struct CodePredictor {
     model: CodePredictorBackbone,
-    lm_head: Vec<Linear>,
+    lm_head: Vec<QLinear>,
     /// Maps talker-sized embeddings to the code predictor dimension when they differ.
     small_to_mtp_projection: Option<Linear>,
 }
 
 impl CodePredictor {
-    fn init(cfg: &CodePredictorConfig, talker_hidden_size: usize, device: &Device) -> Self {
+    fn init(
+        cfg: &CodePredictorConfig,
+        talker_hidden_size: usize,
+        weights: Weights<'_>,
+        kernels: Kernels,
+        device: &Device,
+    ) -> Self {
         let n = cfg.num_code_groups - 1;
         Self {
             model: CodePredictorBackbone {
                 codec_embedding: (0..n)
                     .map(|_| EmbeddingConfig::new(cfg.vocab_size, talker_hidden_size).init(device))
                     .collect(),
-                transformer: Transformer::init(&cfg.transformer_config(), device),
+                transformer: Transformer::init_with(
+                    &cfg.transformer_config(),
+                    "talker.code_predictor.model",
+                    weights,
+                    kernels,
+                    device,
+                ),
             },
             lm_head: (0..n)
-                .map(|_| {
-                    crate::qwen3::linear_config(cfg.hidden_size, cfg.vocab_size)
-                        .with_bias(false)
-                        .init(device)
+                .map(|j| {
+                    let config = crate::qwen3::linear_config(cfg.hidden_size, cfg.vocab_size)
+                        .with_bias(false);
+                    let name = format!("talker.code_predictor.lm_head.{j}.weight");
+                    QLinear::init(&config, &name, weights, device)
                 })
                 .collect(),
             small_to_mtp_projection: (cfg.hidden_size != talker_hidden_size).then(|| {
@@ -167,37 +187,46 @@ impl CodePredictor {
         }
     }
 
-    /// Samples the code of codebook `pass + 1` out of `last`, the hidden state of the pass at
-    /// its last position (1, 1, hidden_size), and hands its embedding on: to the next pass and
-    /// to the talker input of the next frame. Returns the code, which is also written into the
-    /// frame.
-    fn sample_code(
+    /// Predicts the codebooks `1..num_code_groups` of a frame from `first`, the talker hidden
+    /// state and the embedding of the frame's first code (1, 2, talker_hidden_size), drawing
+    /// from `noise`, one vocabulary-sized row per pass.
+    ///
+    /// One pass per codebook, the first on both tokens and each other on the embedding of the
+    /// code the previous one sampled, over a cache that lives only as long as the frame:
+    /// `state` is the empty state the passes start from. Writes nothing, so that it can be
+    /// captured: returns the codes (num_code_groups - 1) and the sum of the embeddings of all
+    /// the frame's codes (1, 1, talker_hidden_size), the next talker input but for its text.
+    fn predict(
         &self,
-        pass: usize,
-        last: Tensor<3>,
-        frame: &mut FrameState,
+        first: Tensor<3>,
+        noise: &Tensor<1>,
+        state: &TransformerState,
         sampling: &Sampling,
-    ) -> Tensor<1, Int> {
-        let logits = self.lm_head[pass].forward(last).cast(DType::F32);
-        let vocab = logits.dims()[2];
-        let noise = frame.noise.clone().narrow(0, pass * vocab, vocab);
-        let code = sampling.draw(logits.reshape([vocab]), noise);
-        // Written in place, as everything in the frame: a captured pass writes the buffers
-        // where they were when it was recorded.
-        frame
-            .codes
-            .inplace(|codes| codes.slice_assign([pass + 1..pass + 2], code.clone()));
-        let embed = self.model.codec_embedding[pass].forward(code.clone().reshape([1, 1]));
-        let hidden = embed.dims()[2];
-        let all = [0..1, 0..1, 0..hidden];
-        frame.acc.inplace(|acc| {
-            let sum = acc.clone() + embed.clone();
-            acc.slice_assign(all.clone(), sum)
-        });
-        if pass + 1 < self.lm_head.len() {
-            frame.next.inplace(|next| next.slice_assign(all, embed));
+    ) -> CodePredictorOutput {
+        let mut state = state.clone();
+        let mut acc = first.clone().narrow(1, 1, 1);
+        let mut xs = first;
+        let mut offset = 0;
+        let mut codes = Vec::with_capacity(self.lm_head.len());
+        for (pass, lm_head) in self.lm_head.iter().enumerate() {
+            let hidden = self
+                .model
+                .transformer
+                .forward(self.project(xs), offset, &mut state);
+            let len = hidden.dims()[1];
+            offset += len;
+            let logits = lm_head
+                .forward(hidden.narrow(1, len - 1, 1))
+                .cast(DType::F32);
+            let vocab = logits.dims()[2];
+            let noise = noise.clone().narrow(0, pass * vocab, vocab);
+            let code = sampling.draw(logits.reshape([vocab]), noise);
+            let embed = self.model.codec_embedding[pass].forward(code.clone().reshape([1, 1]));
+            acc = acc + embed.clone();
+            xs = embed;
+            codes.push(code);
         }
-        code
+        (Tensor::cat(codes, 0), acc)
     }
 }
 
@@ -211,26 +240,28 @@ struct TalkerBackbone {
 #[derive(Module, Debug)]
 struct Talker {
     model: TalkerBackbone,
-    text_projection: ResizeMlp,
-    codec_head: Linear,
+    /// `None` for a checkpoint whose text table holds the projected rows, see
+    /// [`crate::qwen3::gguf`].
+    text_projection: Option<ResizeMlp>,
+    codec_head: QLinear,
     code_predictor: CodePredictor,
 }
 
 impl Talker {
     /// Samples the first code of a frame out of `hidden`, the talker hidden state at the
-    /// position before it (1, 1, hidden_size), and starts the frame with it: the code goes
-    /// into the frame's codes, the hidden state and the embedding of the code become the input
-    /// of the code predictor, and the embedding starts the sum of the next talker input.
+    /// position before it (1, 1, hidden_size). Returns the code (1) and the input of the code
+    /// predictor for the frame, the hidden state and the embedding of the code
+    /// (1, 2, hidden_size), for [`Qwen3Tts::start_frame`] to keep.
     ///
     /// The frame's `bias` says what must not be sampled and `generated` what the repetition
-    /// penalty applies to, which the sampled code is added to. Returns the code.
+    /// penalty applies to. Writes nothing, so that it can be captured.
     fn sample_code0(
         &self,
         hidden: Tensor<3>,
-        frame: &mut FrameState,
+        frame: &FrameState,
         sampling: &Sampling,
         repetition_penalty: f32,
-    ) -> Tensor<1, Int> {
+    ) -> (Tensor<1, Int>, Tensor<3>) {
         let logits = self.codec_head.forward(hidden.clone()).cast(DType::F32);
         let vocab = logits.dims()[2];
         let mut logits = logits.reshape([vocab]);
@@ -250,29 +281,29 @@ impl Talker {
         let len = frame.noise.dims()[0];
         let noise = frame.noise.clone().narrow(0, len - vocab, vocab);
         let code = sampling.draw(logits, noise);
-        frame
-            .codes
-            .inplace(|codes| codes.slice_assign([0..1], code.clone()));
-        if repetition_penalty != 1. {
-            let one = frame.one.clone();
-            frame.generated.inplace(|generated| {
-                generated.select_assign(0, code.clone(), one, IndexingUpdateOp::Assign)
-            });
-        }
         let embed = self
             .model
             .codec_embedding
             .forward(code.clone().reshape([1, 1]));
-        let hidden_size = embed.dims()[2];
-        frame.first.inplace(|first| {
-            first
-                .slice_assign([0..1, 0..1, 0..hidden_size], hidden)
-                .slice_assign([0..1, 1..2, 0..hidden_size], embed.clone())
-        });
-        frame
-            .acc
-            .inplace(|acc| acc.slice_assign([0..1, 0..1, 0..hidden_size], embed));
-        code
+        (code, Tensor::cat(vec![hidden, embed], 1))
+    }
+
+    /// The talker's decode step: the input `xs` (1, 1, hidden_size) at the position `pos`
+    /// holds, over the fixed cache of `state`, then the sampling of the first code of the next
+    /// frame, see [`Self::sample_code0`]. Writes nothing, so that it can be captured: returns
+    /// the code, the code predictor's input and the step's keys and values for the host to
+    /// store, see [`Transformer::forward_step`].
+    fn step(
+        &self,
+        xs: Tensor<3>,
+        pos: &Tensor<1, Int>,
+        state: &TransformerState,
+        frame: &FrameState,
+        (sampling, repetition_penalty): (&Sampling, f32),
+    ) -> TalkerOutput {
+        let (hidden, kv) = self.model.transformer.forward_step(xs, pos, state);
+        let (code, first) = self.sample_code0(hidden, frame, sampling, repetition_penalty);
+        (code, first, kv)
     }
 }
 
@@ -285,24 +316,52 @@ pub struct Model {
 }
 
 impl Model {
-    fn init(cfg: &Config, device: &Device) -> Result<Self, String> {
+    /// The model `cfg` describes, the talker's and the code predictor's projections and heads
+    /// kept as `weights` says, their stacks running `kernels`.
+    ///
+    /// `projected_text` says whether the text table holds the projected rows, so that the
+    /// talker has no text projection of its own.
+    fn init(
+        cfg: &Config,
+        weights: Weights<'_>,
+        kernels: Kernels,
+        projected_text: bool,
+        device: &Device,
+    ) -> Result<Self, String> {
         let tc = &cfg.talker_config;
         let talker = Talker {
             model: TalkerBackbone {
                 codec_embedding: EmbeddingConfig::new(tc.vocab_size, tc.hidden_size).init(device),
-                transformer: Transformer::init(&tc.transformer_config(), device),
+                transformer: Transformer::init_with(
+                    &tc.transformer_config(),
+                    "talker.model",
+                    weights,
+                    kernels,
+                    device,
+                ),
             },
-            text_projection: ResizeMlp::init(
-                tc.text_hidden_size,
-                tc.text_hidden_size,
-                tc.hidden_size,
-                tc.hidden_act,
+            text_projection: (!projected_text).then(|| {
+                ResizeMlp::init(
+                    tc.text_hidden_size,
+                    tc.text_hidden_size,
+                    tc.hidden_size,
+                    tc.hidden_act,
+                    device,
+                )
+            }),
+            codec_head: QLinear::init(
+                &crate::qwen3::linear_config(tc.hidden_size, tc.vocab_size).with_bias(false),
+                "talker.codec_head.weight",
+                weights,
                 device,
             ),
-            codec_head: crate::qwen3::linear_config(tc.hidden_size, tc.vocab_size)
-                .with_bias(false)
-                .init(device),
-            code_predictor: CodePredictor::init(&tc.code_predictor_config, tc.hidden_size, device),
+            code_predictor: CodePredictor::init(
+                &tc.code_predictor_config,
+                tc.hidden_size,
+                weights,
+                kernels,
+                device,
+            ),
         };
         let speaker_encoder = cfg
             .speaker_encoder_config
@@ -314,6 +373,23 @@ impl Model {
             speaker_encoder,
         })
     }
+
+    /// Readies the weights for the fused kernels once they hold the checkpoint's, see
+    /// [`Transformer::pack_norms`].
+    fn pack_norms(&mut self) {
+        self.talker.model.transformer.pack_norms();
+        self.talker.code_predictor.model.transformer.pack_norms();
+    }
+}
+
+/// The number of layers of the talker's stack and of the code predictor's, which the mix of
+/// block kinds depends on.
+fn stack_layers(cfg: &Config) -> (usize, usize) {
+    let tc = &cfg.talker_config;
+    (
+        tc.num_hidden_layers,
+        tc.code_predictor_config.num_hidden_layers,
+    )
 }
 
 /// The talker's text embedding table, which stays in the checkpoint: a prompt reads the
@@ -326,6 +402,8 @@ impl Model {
 struct TextTable {
     /// `None` for a zeroed model, see [`Qwen3Tts::zeroed`], whose rows are all zero.
     file: Option<File>,
+    /// The projected rows of a GGUF checkpoint, read from there rather than from `file`.
+    gguf: Option<crate::qwen3::gguf::TextRows>,
     /// Where its first row starts in the file.
     start: u64,
     rows: usize,
@@ -381,6 +459,7 @@ impl TextTable {
         }
         Ok(Self {
             file: Some(file),
+            gguf: None,
             start: 8 + len + begin,
             rows,
             width,
@@ -392,6 +471,7 @@ impl TextTable {
     fn zeroed(rows: usize, width: usize, dtype: DType) -> Self {
         Self {
             file: None,
+            gguf: None,
             start: 0,
             rows,
             width,
@@ -399,13 +479,31 @@ impl TextTable {
         }
     }
 
+    /// The projected rows of a GGUF checkpoint, see [`crate::qwen3::gguf`].
+    fn gguf(rows: crate::qwen3::gguf::TextRows) -> Self {
+        Self {
+            file: None,
+            start: 0,
+            rows: rows.rows(),
+            width: rows.width(),
+            dtype: DType::F32,
+            gguf: Some(rows),
+        }
+    }
+
     /// Its size in the file.
     fn bytes(&self) -> u64 {
+        if let Some(rows) = &self.gguf {
+            return rows.bytes();
+        }
         (self.rows * self.width * self.dtype.size()) as u64
     }
 
     /// The rows of `ids`, (1, len, width) in `dtype`.
     fn rows(&self, ids: &[u32], dtype: DType) -> Result<TensorData, String> {
+        if let Some(rows) = &self.gguf {
+            return Ok(rows.read(ids)?.convert_dtype(dtype));
+        }
         let row = self.width * self.dtype.size();
         let mut bytes = vec![0; ids.len() * row];
         for (&id, out) in ids.iter().zip(bytes.chunks_exact_mut(row)) {
@@ -491,6 +589,12 @@ pub struct GenerationConfig {
     pub repetition_penalty: f32,
     /// Seeds the device's random number generator, which the sampling draws its noise from.
     pub seed: u64,
+    /// Positions the talker's cache holds at the least, 0 for what the prompt asks.
+    ///
+    /// The decode step attends over the whole cache, so its kernels are keyed on the cache's
+    /// size and each size a generation can grow to is tuned on its first use. A warm-up sets
+    /// this to reach those sizes in a few frames rather than in minutes of speech.
+    pub min_capacity: usize,
 }
 
 impl Default for GenerationConfig {
@@ -509,6 +613,7 @@ impl Default for GenerationConfig {
             },
             repetition_penalty: 1.05,
             seed: 299792458,
+            min_capacity: 0,
         }
     }
 }
@@ -534,12 +639,17 @@ fn check_vocab(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// What the passes of a frame read and write besides the transformer caches: the sampled
-/// codes, the noise the sampling draws from and the embeddings handed from one pass to the
-/// next. A captured pass reads and writes these buffers in place, at the addresses it was
-/// recorded with, and the eager passes go through the same buffers so that either kind can
-/// follow the other. The sixteen samplings of a frame all happen on the device this way and
-/// the host reads the codes once per frame, see [`Qwen3Tts::read_codes`].
+/// What the passes of a frame read besides the model and the talker's cache, and what the host
+/// keeps of what they return: the sampled codes, the noise the sampling draws from and the
+/// embeddings handed from the talker to the code predictor and back.
+///
+/// The host writes these buffers, in place, between passes. A captured pass reads them where
+/// they were when it was recorded and writes none of them: Burn writes nothing in place while
+/// it captures, so a pass that wrote here would write a buffer of its own, which every replay
+/// would write again and nothing would read. Each pass returns what it computes instead, and
+/// the host copies that into the frame after it, see [`Qwen3Tts::start_frame`] and
+/// [`Qwen3Tts::end_frame`]. The sixteen samplings of a frame all happen on the device this way,
+/// and the host reads the codes once per frame.
 struct FrameState {
     /// The codes of the frame being generated, one per codebook.
     codes: Tensor<1, Int>,
@@ -552,14 +662,11 @@ struct FrameState {
     generated: Tensor<1>,
     /// A one, what marks a token in `generated`.
     one: Tensor<1>,
-    /// The input of the first pass of the code predictor, the talker hidden state and the
-    /// embedding of the first code: (1, 2, talker_hidden_size).
+    /// The input of the code predictor, the talker hidden state and the embedding of the first
+    /// code: (1, 2, talker_hidden_size).
     first: Tensor<3>,
-    /// The input of every other pass, the embedding of the code just predicted:
-    /// (1, 1, talker_hidden_size).
-    next: Tensor<3>,
-    /// The sum of the embeddings of the codes of the frame so far, which is the next talker
-    /// input but for its text: (1, 1, talker_hidden_size).
+    /// The sum of the embeddings of the codes of the frame, which is the next talker input but
+    /// for its text: (1, 1, talker_hidden_size).
     acc: Tensor<3>,
 }
 
@@ -576,33 +683,87 @@ impl FrameState {
             generated: Tensor::zeros([tc.vocab_size], f32),
             one: Tensor::ones([1], f32),
             first: Tensor::zeros([1, 2, hidden], (device, dtype)),
-            next: Tensor::zeros([1, 1, hidden], (device, dtype)),
             acc: Tensor::zeros([1, 1, hidden], (device, dtype)),
         }
     }
 }
 
-/// A captured pass of either model. It writes its results into the [`FrameState`] and
-/// returns the code it sampled.
-type Pass = Graph<Tensor<1, Int>, Box<dyn FnMut() -> Tensor<1, Int>>>;
+/// What the talker's decode step returns: the first code of the next frame (1), the code
+/// predictor's input for that frame (1, 2, hidden_size), and the step's keys and values
+/// (2 × layers, Hkv, 1, D), see [`Talker::step`].
+type TalkerOutput = (Tensor<1, Int>, Tensor<3>, Tensor<4>);
 
-/// The forward passes of the code predictor captured as graphs, one per predicted codebook.
+/// What the code predictor returns for a frame: the codes of the codebooks after the first
+/// (num_code_groups - 1) and the sum of the frame's code embeddings (1, 1, hidden_size), see
+/// [`CodePredictor::predict`].
+type CodePredictorOutput = (Tensor<1, Int>, Tensor<3>);
+
+/// A pass of either model, captured as a graph and replayed, or run as it is.
+///
+/// A pass is the same few hundred kernels every frame, on tensors of the same shapes. Captured
+/// once, it replays as one dispatch instead of the few hundred operations Burn would otherwise
+/// turn into kernels one at a time, which is what bounds the frame rate. A replay reads the very
+/// buffers it was recorded with, so a pass reads its inputs from buffers the host rewrites in
+/// place, and writes nothing but its own output, which the host copies where the next pass
+/// reads it. Run as it is, the same closure gives the same result, one operation at a time:
+/// what a model whose graphs are off does, and what a device without graph support does.
+enum Pass<T> {
+    Captured(Graph<T, Box<dyn FnMut() -> T>>),
+    Eager(Box<dyn FnMut() -> T>),
+}
+
+impl<T: Clone> Pass<T> {
+    /// The pass `run`, captured on `device` when `captured` is set. `settle` reads something
+    /// `run` returns: what makes a run happen.
+    fn new(
+        mut run: Box<dyn FnMut() -> T>,
+        captured: bool,
+        settle: impl Fn(T),
+        device: &Device,
+    ) -> Self {
+        if !captured {
+            return Self::Eager(run);
+        }
+        // Kernels get compiled and autotuned the first time a pass runs, and a capture keeps
+        // every buffer its runs touch, which for the dozens of candidates an autotune
+        // benchmarks amounts to gigabytes. Running the pass once beforehand leaves the
+        // capture nothing to tune. The pass writes nothing, so running it is harmless.
+        settle(run());
+        Self::Captured(capture(device, run))
+    }
+
+    /// Runs the pass on what its inputs hold now.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Graph::replay`]: every buffer a captured pass reads is alive, and written
+    /// through the same device client and stream as the replay.
+    unsafe fn run(&mut self) -> T {
+        match self {
+            Self::Captured(graph) => unsafe { graph.replay() }.clone(),
+            Self::Eager(run) => run(),
+        }
+    }
+
+    /// Whether the pass replays as a hardware graph, rather than by running its operations
+    /// again; `None` if it was not captured.
+    fn is_hardware(&self) -> Option<bool> {
+        match self {
+            Self::Captured(graph) => Some(graph.is_hardware()),
+            Self::Eager(_) => None,
+        }
+    }
+}
+
+/// The code predictor's passes of a frame, as one [`Pass`].
 ///
 /// A frame runs the code predictor once per codebook it predicts, on a single token each time
-/// (two the first time), and each of those passes is the same few hundred kernels on tensors of
-/// the same shapes. Captured once, a pass replays as one dispatch instead of the few hundred
-/// operations Burn would otherwise turn into kernels one at a time, which is what bounded the
-/// frame rate. A replay reads and writes the very buffers it was recorded with: its input is
-/// the embedding the previous pass wrote into the [`FrameState`], its key/value caches are
-/// preallocated and written in place at the position of the pass, and it ends by sampling its
-/// code and writing the embedding for the next pass, so the passes of a frame replay back to
-/// back with nothing to wait for in between.
-///
-/// On a device without graph support a replay runs the same code eagerly.
-struct CodePredictorGraphs {
-    /// Indexed by the codebook the pass predicts, minus one. The passes own their caches.
-    passes: Vec<Pass>,
-    /// What the passes were captured to sample with.
+/// (two the first time), and each pass decides the input of the next. Its cache lives only as
+/// long as the frame, so the fifteen passes are one pure computation from the frame's first
+/// code and the talker's hidden state to the frame's other codes, and are captured as one.
+struct CodePredictorPass {
+    pass: Pass<CodePredictorOutput>,
+    /// What the pass was made to sample with.
     sampling: Sampling,
 }
 
@@ -613,31 +774,33 @@ fn write_position(buffer: &mut Tensor<1, Int>, pos: usize, device: &Device) {
     buffer.inplace(|buffer| buffer.slice_assign([0..1], at));
 }
 
-/// What the captured decode steps of the talker share, see [`TalkerGraphs`].
-struct TalkerGraphState {
+/// What the talker's decode step reads besides the model and the frame, which the host writes
+/// between steps.
+struct TalkerStepState {
     transformer: TransformerState,
-    /// The input token of the step: (1, 1, hidden_size).
+    /// The input of the step: (1, 1, hidden_size).
     input: Tensor<3>,
     /// Its position.
     pos: Tensor<1, Int>,
 }
 
-/// The decode step of the talker captured as a graph.
+/// The decode step of the talker, as a [`Pass`].
 ///
-/// Unlike the code predictor's passes, the talker's step is the same computation at a different
-/// position every frame, with a cache that grows across frames: it is captured once with the
-/// position held by a device tensor, see [`Transformer::forward_at`], and replayed for every
-/// frame after the input and the position are written in place. The caches are preallocated and
-/// the step attends to all of them through a mask hiding the positions after the current one,
-/// so they start small, for the prompt and a few hundred frames, and double when a generation
-/// outgrows them, which moves them and captures the step again. The step ends by sampling the
-/// first code of the next frame and starting that frame, see [`Talker::sample_code0`].
-struct TalkerGraphs {
-    state: Rc<RefCell<TalkerGraphState>>,
-    /// The number of positions the caches hold.
+/// The talker's step is the same computation at a different position every frame, with a cache
+/// that grows across frames: its position is held by a device tensor, see
+/// [`Transformer::forward_step`], and the input and the position are written in place before
+/// every run. The cache is preallocated and the step attends to all of it through a mask
+/// hiding the positions from its own on; the step returns its keys and values, which the host
+/// stores at the position after the run. The cache starts small, for the prompt and a few
+/// hundred frames, and doubles when a generation outgrows it, which moves it and makes the step
+/// again. The step ends by sampling the first code of the next frame, see
+/// [`Talker::sample_code0`].
+struct TalkerStep {
+    state: Rc<RefCell<TalkerStepState>>,
+    /// The number of positions the cache holds.
     capacity: usize,
-    pass: Pass,
-    /// What the step was captured to sample with.
+    pass: Pass<TalkerOutput>,
+    /// What the step was made to sample with.
     sampling: Sampling,
     repetition_penalty: f32,
 }
@@ -645,16 +808,16 @@ struct TalkerGraphs {
 pub struct Qwen3Tts {
     model: Model,
     text_table: TextTable,
-    talker_state: TransformerState,
+    /// The empty state the code predictor's passes of a frame start from.
     code_predictor_state: TransformerState,
     frame: Rc<RefCell<FrameState>>,
     /// Whether the passes of the code predictor are captured and replayed, see
-    /// [`CodePredictorGraphs`].
+    /// [`CodePredictorPass`].
     graph_code_predictor: bool,
-    code_predictor_graphs: Option<CodePredictorGraphs>,
-    /// Whether the talker's decode steps are captured and replayed, see [`TalkerGraphs`].
+    code_predictor_pass: Option<CodePredictorPass>,
+    /// Whether the talker's decode step is captured and replayed, see [`TalkerStep`].
     graph_talker: bool,
-    talker_graphs: Option<TalkerGraphs>,
+    talker_step: Option<TalkerStep>,
     /// Whether the end of speech token is never sampled, so a generation runs until its
     /// caller stops it or `max_new_tokens`: set on a zeroed model, whose draws are uniform
     /// and would otherwise end a generation at a random frame.
@@ -666,15 +829,62 @@ pub struct Qwen3Tts {
 
 impl Qwen3Tts {
     /// Loads a checkpoint from its `model.safetensors` file, casting the weights to `dtype`.
-    /// `read` counts the file's bytes as they are read.
+    /// `read` counts the file's bytes as they are read. On a GPU the talker's and the code
+    /// predictor's matrices become blocks (see [`crate::qwen3::precision`]), which a load
+    /// keeps in `cache_dir`, when there is one, for the next load to read rather than make.
     pub fn load(
         cfg: &Config,
         weights: &Path,
         dtype: DType,
         device: &Device,
         read: &Arc<AtomicU64>,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let precision = crate::qwen3::precision(device)?;
+        let cache = cache_dir.and_then(|dir| BlockCache::path(dir, weights, precision));
+        Self::load_as(
+            cfg,
+            weights,
+            dtype,
+            device,
+            read,
+            (precision, cache),
+            Kernels::Fused,
+        )
+    }
+
+    /// [`Self::load`], the talker's and code predictor's matrices kept as `precision` says, in
+    /// the block cache at `cache` if there is one, its stacks running `kernels`.
+    pub(crate) fn load_as(
+        cfg: &Config,
+        weights: &Path,
+        dtype: DType,
+        device: &Device,
+        read: &Arc<AtomicU64>,
+        (precision, cache): (Precision, Option<PathBuf>),
+        kernels: Kernels,
     ) -> Result<Self, String> {
         check_vocab(cfg)?;
+        let (talker_layers, code_predictor_layers) = stack_layers(cfg);
+        let blocks = if precision.any_blocks() {
+            let blocks = CheckpointBlocks::new(
+                Safetensors::open(weights)?,
+                precision,
+                talker_layers,
+                code_predictor_layers,
+                Arc::clone(read),
+            );
+            Some(match cache {
+                Some(path) => blocks.with_cache(BlockCache::open(path)),
+                None => blocks,
+            })
+        } else {
+            None
+        };
+        let model_weights = match &blocks {
+            Some(blocks) => Weights::Blocks(blocks),
+            None => Weights::Dense,
+        };
         let text_table = TextTable::open(
             weights,
             cfg.talker_config.text_vocab_size,
@@ -687,7 +897,7 @@ impl Qwen3Tts {
         // for the process. In the dynamic pools they would share pages with the
         // activations, and a page a weight sits in can never be handed back.
         let (mut model, mut result) = device.memory_persistent_allocations((), |()| {
-            let mut model = Model::init(cfg, device)?;
+            let mut model = Model::init(cfg, model_weights, kernels, false, device)?;
             let mut store = SafetensorsStore::from_file(weights)
                 .with_from_adapter(
                     crate::qwen3::ReadCounter(Arc::clone(read))
@@ -711,7 +921,55 @@ impl Qwen3Tts {
             model.speaker_encoder = None;
             result.missing.retain(|(path, _)| !speaker_encoder(path));
         }
+        if let Some(error) = blocks.as_ref().and_then(CheckpointBlocks::error) {
+            return Err(format!("failed to load {}: {error}", weights.display()));
+        }
         crate::qwen3::check_apply_result("talker", &result)?;
+        if let Some(blocks) = blocks {
+            blocks.finish();
+        }
+        model.pack_norms();
+        Ok(Self::assemble(cfg, model, text_table, dtype, device))
+    }
+
+    /// Loads a checkpoint published as GGUF files (see [`crate::qwen3::gguf`]), casting the
+    /// weights it keeps dense to `dtype`. On a GPU the talker's matrices are the file's blocks
+    /// and the code predictor's are quantized as they are read, as
+    /// [`crate::qwen3::precision`] says; no block cache is needed, since nothing takes long.
+    pub fn load_gguf(
+        cfg: &Config,
+        source: &Arc<crate::qwen3::gguf::GgufCheckpoint>,
+        dtype: DType,
+        device: &Device,
+        read: &Arc<AtomicU64>,
+    ) -> Result<Self, String> {
+        check_vocab(cfg)?;
+        let precision = crate::qwen3::precision(device)?;
+        let (talker_layers, code_predictor_layers) = stack_layers(cfg);
+        let blocks = source.blocks(precision, talker_layers, code_predictor_layers);
+        let model_weights = if precision.any_blocks() {
+            Weights::Blocks(&blocks)
+        } else {
+            Weights::Dense
+        };
+        let tc = &cfg.talker_config;
+        let text_table = TextTable::gguf(source.text_rows(tc.text_vocab_size, tc.hidden_size));
+        // Never read as part of the load, the table counts as read, as from safetensors.
+        read.fetch_add(text_table.bytes(), Ordering::Relaxed);
+        // In the persistent pool, as from safetensors.
+        let (mut model, result) = device.memory_persistent_allocations((), |()| {
+            let mut model = Model::init(cfg, model_weights, Kernels::Fused, true, device)?;
+            let tensors = source.talker_tensors(&blocks.taken(), dtype);
+            let (tensors, _) = remapper(cfg)?.remap(tensors);
+            let adapter = crate::qwen3::CheckpointAdapter.chain(FloatCastAdapter::to(dtype));
+            let result = model.apply(tensors, None, Some(Box::new(adapter)), false);
+            Ok::<_, String>((model, result))
+        })?;
+        if let Some(error) = source.error() {
+            return Err(error);
+        }
+        crate::qwen3::check_apply_result("talker", &result)?;
+        model.pack_norms();
         Ok(Self::assemble(cfg, model, text_table, dtype, device))
     }
 
@@ -724,7 +982,15 @@ impl Qwen3Tts {
         check_vocab(cfg)?;
         let tc = &cfg.talker_config;
         let text_table = TextTable::zeroed(tc.text_vocab_size, tc.text_hidden_size, dtype);
-        let model = Model::init(cfg, device)?.map(&mut crate::qwen3::Zeros { dtype });
+        let (talker_layers, code_predictor_layers) = stack_layers(cfg);
+        let blocks = ZeroBlocks {
+            precision: crate::qwen3::precision(device)?,
+            talker_layers,
+            code_predictor_layers,
+        };
+        let mut model = Model::init(cfg, Weights::Blocks(&blocks), Kernels::Fused, false, device)?
+            .map(&mut crate::qwen3::Zeros { dtype });
+        model.pack_norms();
         let mut zeroed = Self::assemble(cfg, model, text_table, dtype, device);
         zeroed.endless = true;
         Ok(zeroed)
@@ -738,17 +1004,18 @@ impl Qwen3Tts {
         dtype: DType,
         device: &Device,
     ) -> Self {
+        let code_predictor = &cfg.talker_config.code_predictor_config;
         Self {
-            talker_state: TransformerState::new(
-                &cfg.talker_config.transformer_config(),
-                dtype,
-                device,
-            ),
+            // A pass of one token attends through cubek's kernel over a cache, and the first
+            // pass, of two, masks causally without an upload, which a capture cannot hold.
+            // Two tokens in the first pass, then one per pass.
             code_predictor_state: TransformerState::new(
-                &cfg.talker_config.code_predictor_config.transformer_config(),
+                &code_predictor.transformer_config(),
                 dtype,
                 device,
             )
+            .with_positions(code_predictor.num_code_groups)
+            .for_capture()
             .with_residual_scale(code_predictor_residual_scale(dtype)),
             frame: Rc::new(RefCell::new(FrameState::new(
                 &cfg.talker_config,
@@ -756,9 +1023,9 @@ impl Qwen3Tts {
                 device,
             ))),
             graph_code_predictor: false,
-            code_predictor_graphs: None,
+            code_predictor_pass: None,
             graph_talker: false,
-            talker_graphs: None,
+            talker_step: None,
             endless: false,
             model,
             text_table,
@@ -768,58 +1035,68 @@ impl Qwen3Tts {
         }
     }
 
-    /// Makes the generations from now on capture the talker's decode step as graphs and replay
-    /// them, see [`TalkerGraphs`]. The capture happens at the start of a generation, whose
-    /// length decides the size of the caches.
+    /// Makes the generations from now on capture the talker's decode step as a graph and
+    /// replay it, see [`TalkerStep`]. The capture happens at the start of a generation, whose
+    /// length decides the size of the cache.
     pub fn enable_talker_graphs(&mut self) {
         self.graph_talker = true;
+        self.talker_step = None;
     }
 
-    /// Makes the generations from now on capture the passes of the code predictor as graphs
-    /// and replay them, see [`CodePredictorGraphs`]. The capture happens at the start of the
-    /// first generation.
+    /// Makes the generations from now on capture the passes of the code predictor as a graph
+    /// and replay it, see [`CodePredictorPass`]. The capture happens at the start of the next
+    /// generation.
     pub fn enable_code_predictor_graphs(&mut self) {
         self.graph_code_predictor = true;
+        self.code_predictor_pass = None;
+    }
+
+    /// Turns the captured graphs of the talker's step and of the code predictor on or off for
+    /// the generations from now on, to compare a captured run with a plain one.
+    #[cfg(test)]
+    pub(crate) fn set_graphs(&mut self, talker: bool, code_predictor: bool) {
+        self.graph_talker = talker;
+        self.graph_code_predictor = code_predictor;
+        self.talker_step = None;
+        self.code_predictor_pass = None;
     }
 
     /// How the talker's decode step ran in the last generation, if it was captured: whether
     /// the device replays it as a hardware graph, rather than by running its operations again.
     pub fn talker_graph_is_hardware(&self) -> Option<bool> {
-        self.talker_graphs
-            .as_ref()
-            .map(|graphs| graphs.pass.is_hardware())
+        self.talker_step.as_ref()?.pass.is_hardware()
     }
 
     /// The same for the passes of the code predictor.
     pub fn code_predictor_graph_is_hardware(&self) -> Option<bool> {
-        self.code_predictor_graphs
-            .as_ref()
-            .map(|graphs| graphs.passes.iter().all(|pass| pass.is_hardware()))
+        self.code_predictor_pass.as_ref()?.pass.is_hardware()
     }
 
-    /// Makes sure the talker's caches and captured step can hold a prompt of `prefix_len`
-    /// tokens plus some frames, and that the step samples as `config` says, see
-    /// [`TalkerGraphs`].
-    fn prepare_talker_graphs(&mut self, prefix_len: usize, config: &GenerationConfig) {
-        if self.talker_graphs.as_ref().is_some_and(|graphs| {
-            graphs.capacity > prefix_len
-                && graphs.sampling == config.sampling
-                && graphs.repetition_penalty == config.repetition_penalty
+    /// Makes sure the talker's cache and step can hold a prompt of `prefix_len` tokens plus
+    /// some frames, and that the step samples as `config` says, see [`TalkerStep`].
+    fn prepare_talker(&mut self, prefix_len: usize, config: &GenerationConfig) {
+        if self.talker_step.as_ref().is_some_and(|step| {
+            step.capacity > prefix_len
+                && step.capacity >= config.min_capacity
+                && step.sampling == config.sampling
+                && step.repetition_penalty == config.repetition_penalty
         }) {
             return;
         }
-        // The old step replays against the old caches, so it goes before those do.
-        self.talker_graphs = None;
-        let capacity = (prefix_len + 256).next_power_of_two();
+        // The old step replays against the old cache, so it goes before that does.
+        self.talker_step = None;
+        let capacity = (prefix_len + 256)
+            .next_power_of_two()
+            .max(config.min_capacity.next_power_of_two());
         let cfg = self.config.talker_config.transformer_config();
         let hidden = self.config.talker_config.hidden_size;
-        let state = Rc::new(RefCell::new(TalkerGraphState {
-            transformer: TransformerState::new_fixed(&cfg, 1, capacity, self.dtype, &self.device),
+        let state = Rc::new(RefCell::new(TalkerStepState {
+            transformer: TransformerState::new_fixed(&cfg, capacity, self.dtype, &self.device),
             input: Tensor::zeros([1, 1, hidden], (&self.device, self.dtype)),
             pos: Tensor::zeros([1], &self.device),
         }));
-        let pass = self.capture_talker_pass(&state, capacity, config);
-        self.talker_graphs = Some(TalkerGraphs {
+        let pass = self.talker_pass(&state, config);
+        self.talker_step = Some(TalkerStep {
             state,
             capacity,
             pass,
@@ -828,72 +1105,60 @@ impl Qwen3Tts {
         });
     }
 
-    /// Captures the talker's decode step over `state`, whose caches hold `capacity` positions,
-    /// the sampling of the first code of the next frame included.
-    fn capture_talker_pass(
+    /// The talker's decode step over `state`, the sampling of the first code of the next frame
+    /// included, captured if the talker's graphs are on.
+    fn talker_pass(
         &self,
-        state: &Rc<RefCell<TalkerGraphState>>,
-        capacity: usize,
+        state: &Rc<RefCell<TalkerStepState>>,
         config: &GenerationConfig,
-    ) -> Pass {
-        // The warm-up runs write the cache at the position held by `pos`: the last one, which
-        // the generation has not reached, and whose content is masked until it does.
-        write_position(&mut state.borrow_mut().pos, capacity - 1, &self.device);
+    ) -> Pass<TalkerOutput> {
         let talker = self.model.talker.clone();
-        let state = state.clone();
-        let frame = self.frame.clone();
+        let state = Rc::clone(state);
+        let frame = Rc::clone(&self.frame);
         let sampling = config.sampling.clone();
         let repetition_penalty = config.repetition_penalty;
-        let mut run: Box<dyn FnMut() -> Tensor<1, Int>> = Box::new(move || {
-            let state = &mut *state.borrow_mut();
-            let hidden = talker.model.transformer.forward_at(
+        let run: Box<dyn FnMut() -> TalkerOutput> = Box::new(move || {
+            let state = &*state.borrow();
+            talker.step(
                 state.input.clone(),
                 &state.pos,
-                &mut state.transformer,
-            );
-            talker.sample_code0(
-                hidden,
-                &mut frame.borrow_mut(),
-                &sampling,
-                repetition_penalty,
+                &state.transformer,
+                &frame.borrow(),
+                (&sampling, repetition_penalty),
             )
         });
-        // Compiled and autotuned outside the capture, as for the code predictor.
-        let _ = run().into_data();
-        capture(&self.device, run)
+        Pass::new(
+            run,
+            self.graph_talker,
+            |(code, _, _)| {
+                let _ = code.into_data();
+            },
+            &self.device,
+        )
     }
 
-    /// One decode step of the talker through its captured graph: `input` (1, 1, hidden_size)
-    /// at position `pos`. The step ends by sampling the first code of the next frame and
-    /// starting that frame, see [`Talker::sample_code0`]; `generated` holds the first codes
-    /// sampled so far.
-    fn talker_step(
-        &mut self,
-        input: Tensor<3>,
-        pos: usize,
-        config: &GenerationConfig,
-        generated: &[u32],
-    ) {
-        let mut graphs = self
-            .talker_graphs
+    /// One decode step of the talker: `input` (1, 1, hidden_size) at position `pos`, then the
+    /// sampling of the first code of the next frame, which starts that frame, see
+    /// [`Self::start_frame`].
+    fn talker_step(&mut self, input: Tensor<3>, pos: usize, config: &GenerationConfig) {
+        let mut step = self
+            .talker_step
             .take()
-            .expect("the talker graphs are prepared at the start of a generation");
-        if pos >= graphs.capacity {
-            let TalkerGraphs {
+            .expect("the talker step is prepared at the start of a generation");
+        if pos >= step.capacity {
+            // The step replays against the old cache, so it goes before that moves.
+            let TalkerStep {
                 state,
                 capacity,
                 pass,
                 sampling,
                 repetition_penalty,
-            } = graphs;
-            // The step replays against the old caches, so it goes before those move.
+            } = step;
             drop(pass);
             let capacity = capacity * 2;
             state.borrow_mut().transformer.grow(capacity);
-            let pass = self.capture_talker_pass(&state, capacity, config);
-            // The runs of the capture sampled codes of their own.
-            self.write_generated(generated);
-            graphs = TalkerGraphs {
+            let pass = self.talker_pass(&state, config);
+            step = TalkerStep {
                 state,
                 capacity,
                 pass,
@@ -902,83 +1167,92 @@ impl Qwen3Tts {
             };
         }
         {
-            let state = &mut *graphs.state.borrow_mut();
+            let state = &mut *step.state.borrow_mut();
             let hidden = input.dims()[2];
-            // Written in place: the state holds the only reference to the two buffers.
+            // In place: the buffers are what a captured step reads.
             state
                 .input
                 .inplace(|buffer| buffer.slice_assign([0..1, 0..1, 0..hidden], input));
             write_position(&mut state.pos, pos, &self.device);
         }
-        // Safety: every buffer the step reads or writes is kept alive by `graphs`, by the
-        // frame or by the model, the writes above and the reads of the frame go through the
-        // same client and stream as the replay, and nothing else touches those buffers in the
-        // meantime.
-        let _ = unsafe { graphs.pass.replay() };
-        self.talker_graphs = Some(graphs);
+        // Safety: every buffer the step reads is kept alive by `step`, by the frame or by the
+        // model, the writes before and after go through the same client and stream as the
+        // replay, and nothing else touches those buffers in the meantime.
+        let (code, first, kv) = unsafe { step.pass.run() };
+        // Also in place, for the next step to read. The position is uploaded again rather than
+        // taken from a tensor made before the replay, which must not be read after it.
+        let at = Tensor::<1, Int>::from_data([pos as i64], &self.device);
+        step.state.borrow_mut().transformer.store(kv, at);
+        self.start_frame(code, first, step.repetition_penalty);
+        self.talker_step = Some(step);
     }
 
-    /// Captures the forward passes of the code predictor as graphs sampling as `sampling`
-    /// says, unless they already are, see [`CodePredictorGraphs`].
-    fn prepare_code_predictor_graphs(&mut self, sampling: &Sampling) {
+    /// Keeps the first code of a frame and the code predictor's input, which the talker's
+    /// step or the prompt's last position returned: the code goes into the frame's codes and
+    /// into what the repetition penalty applies to, the input where the code predictor reads
+    /// it. In place, as every write of the frame: a captured pass reads the buffers where they
+    /// were when it was recorded.
+    fn start_frame(&self, code: Tensor<1, Int>, first: Tensor<3>, repetition_penalty: f32) {
+        let frame = &mut *self.frame.borrow_mut();
+        let [_, len, hidden] = first.dims();
+        frame
+            .first
+            .inplace(|buffer| buffer.slice_assign([0..1, 0..len, 0..hidden], first));
+        if repetition_penalty != 1. {
+            let one = frame.one.clone();
+            let code = code.clone();
+            frame.generated.inplace(|generated| {
+                generated.select_assign(0, code, one, IndexingUpdateOp::Assign)
+            });
+        }
+        frame
+            .codes
+            .inplace(|codes| codes.slice_assign([0..1], code));
+    }
+
+    /// Keeps the codes the code predictor returned and the sum of the frame's code
+    /// embeddings, see [`Self::start_frame`].
+    fn end_frame(&self, (codes, acc): CodePredictorOutput) {
+        let frame = &mut *self.frame.borrow_mut();
+        let n = codes.dims()[0];
+        frame
+            .codes
+            .inplace(|buffer| buffer.slice_assign([1..n + 1], codes));
+        let [_, _, hidden] = acc.dims();
+        frame
+            .acc
+            .inplace(|buffer| buffer.slice_assign([0..1, 0..1, 0..hidden], acc));
+    }
+
+    /// Makes the code predictor's passes of a frame sampling as `sampling` says, unless they
+    /// already are, see [`CodePredictorPass`].
+    fn prepare_code_predictor(&mut self, sampling: &Sampling) {
         if self
-            .code_predictor_graphs
+            .code_predictor_pass
             .as_ref()
-            .is_some_and(|graphs| &graphs.sampling == sampling)
+            .is_some_and(|pass| &pass.sampling == sampling)
         {
             return;
         }
-        self.code_predictor_graphs = None;
-        let code_predictor = &self.model.talker.code_predictor;
-        let num_passes = code_predictor.lm_head.len();
-        // Two tokens in the first pass, then one per pass.
-        let capacity = num_passes + 1;
-        let state = Rc::new(RefCell::new(
-            TransformerState::new_fixed(
-                &self
-                    .config
-                    .talker_config
-                    .code_predictor_config
-                    .transformer_config(),
-                1,
-                capacity,
-                self.dtype,
-                &self.device,
-            )
-            .with_residual_scale(code_predictor_residual_scale(self.dtype))
-            .for_capture(),
-        ));
-        let passes = (0..num_passes)
-            .map(|pass| {
-                let state = state.clone();
-                let frame = self.frame.clone();
-                let code_predictor = code_predictor.clone();
-                let sampling = sampling.clone();
-                let mut run: Box<dyn FnMut() -> Tensor<1, Int>> = Box::new(move || {
-                    let state = &mut *state.borrow_mut();
-                    let frame = &mut *frame.borrow_mut();
-                    let (xs, pos) = match pass {
-                        0 => (frame.first.clone(), 0),
-                        _ => (frame.next.clone(), pass + 1),
-                    };
-                    let hidden = code_predictor.model.transformer.forward(
-                        code_predictor.project(xs),
-                        pos,
-                        state,
-                    );
-                    let len = hidden.dims()[1];
-                    code_predictor.sample_code(pass, hidden.narrow(1, len - 1, 1), frame, &sampling)
-                });
-                // Kernels get compiled and autotuned the first time a pass runs, and the capture
-                // keeps every buffer its warm-up runs touch, which for the dozens of candidates
-                // an autotune benchmarks amounts to gigabytes. Running the pass once beforehand
-                // leaves the capture nothing to tune. The read is what makes the run happen.
-                let _ = run().into_data();
-                capture(&self.device, run)
-            })
-            .collect::<Vec<_>>();
-        self.code_predictor_graphs = Some(CodePredictorGraphs {
-            passes,
+        self.code_predictor_pass = None;
+        let code_predictor = self.model.talker.code_predictor.clone();
+        let state = self.code_predictor_state.clone();
+        let frame = Rc::clone(&self.frame);
+        let run_sampling = sampling.clone();
+        let run: Box<dyn FnMut() -> CodePredictorOutput> = Box::new(move || {
+            let frame = &*frame.borrow();
+            code_predictor.predict(frame.first.clone(), &frame.noise, &state, &run_sampling)
+        });
+        let pass = Pass::new(
+            run,
+            self.graph_code_predictor,
+            |(codes, _)| {
+                let _ = codes.into_data();
+            },
+            &self.device,
+        );
+        self.code_predictor_pass = Some(CodePredictorPass {
+            pass,
             sampling: sampling.clone(),
         });
     }
@@ -1034,18 +1308,6 @@ impl Qwen3Tts {
             .borrow_mut()
             .generated
             .inplace(|buffer| buffer.slice_assign([0..vocab], mask));
-    }
-
-    /// Reads the codes of the frame just generated, the one round trip of a frame.
-    fn read_codes(&self) -> Vec<u32> {
-        self.frame
-            .borrow()
-            .codes
-            .clone()
-            .into_data()
-            .iter::<i64>()
-            .map(|code| code as u32)
-            .collect()
     }
 
     pub fn config(&self) -> &Config {
@@ -1124,7 +1386,10 @@ impl Qwen3Tts {
     fn text_embed(&self, ids: &[u32]) -> Result<Tensor<3>, String> {
         let rows = self.text_table.rows(ids, self.dtype)?;
         let embeddings = Tensor::from_data(rows, (&self.device, self.dtype));
-        Ok(self.model.talker.text_projection.forward(embeddings))
+        Ok(match &self.model.talker.text_projection {
+            Some(projection) => projection.forward(embeddings),
+            None => embeddings,
+        })
     }
 
     /// Codec embeddings, shape (1, len, hidden_size).
@@ -1348,40 +1613,18 @@ impl Qwen3Tts {
         Ok((Tensor::cat(parts, 1), trailing, tts_pad))
     }
 
-    /// Predicts the remaining codebooks of the frame started by [`Talker::sample_code0`],
-    /// into the frame's codes.
-    fn predict_codes(&mut self, sampling: &Sampling) {
-        if let Some(graphs) = &mut self.code_predictor_graphs {
-            for pass in graphs.passes.iter_mut() {
-                // Safety: every buffer a pass reads or writes is kept alive by `graphs`, by the
-                // frame or by the model, the writes and reads of the frame go through the same
-                // client and stream as the replays, and nothing else touches those buffers in
-                // the meantime.
-                let _ = unsafe { pass.replay() };
-            }
-            return;
-        }
-        self.predict_codes_eager(sampling);
-    }
-
-    /// [`predict_codes`](Self::predict_codes) as plain operations, with a growing cache.
-    fn predict_codes_eager(&mut self, sampling: &Sampling) {
-        let code_predictor = &self.model.talker.code_predictor;
-        self.code_predictor_state.reset();
-        let frame = &mut *self.frame.borrow_mut();
-        let mut xs = frame.first.clone();
-        let mut offset = 0;
-        for pass in 0..code_predictor.lm_head.len() {
-            let hidden = code_predictor.model.transformer.forward(
-                code_predictor.project(xs),
-                offset,
-                &mut self.code_predictor_state,
-            );
-            let len = hidden.dims()[1];
-            offset += len;
-            code_predictor.sample_code(pass, hidden.narrow(1, len - 1, 1), frame, sampling);
-            xs = frame.next.clone();
-        }
+    /// Predicts the remaining codebooks of the frame [`Self::start_frame`] started, into the
+    /// frame's codes.
+    fn predict_codes(&mut self) {
+        let pass = self
+            .code_predictor_pass
+            .as_mut()
+            .expect("the code predictor is prepared at the start of a generation");
+        // Safety: every buffer the pass reads is kept alive by the pass, by the frame or by the
+        // model, the writes of the frame and its reads go through the same client and stream as
+        // the replay, and nothing else touches those buffers in the meantime.
+        let output = unsafe { pass.pass.run() };
+        self.end_frame(output);
     }
 
     /// Generates the codec frames for `prompt`, each frame holding `num_code_groups` codes.
@@ -1401,98 +1644,165 @@ impl Qwen3Tts {
     ) -> Result<Vec<Vec<u32>>, String> {
         let (embeds, trailing, tts_pad) = self.build_prompt(prompt)?;
         let eos = self.config.talker_config.codec_eos_token_id;
-        let trailing_len = trailing.dims()[1];
         let prefix_len = embeds.dims()[1];
         // The draws take their noise from the device's generator.
         self.device.seed(config.seed);
-        if self.graph_code_predictor {
-            self.prepare_code_predictor_graphs(&config.subtalker_sampling);
-        }
-        if self.graph_talker {
-            self.prepare_talker_graphs(prefix_len, config);
-        }
-        let mut generated = Vec::new();
-        self.write_generated(&generated);
+        self.prepare_code_predictor(&config.subtalker_sampling);
+        self.prepare_talker(prefix_len, config);
+        self.write_generated(&[]);
         // The end of speech token is suppressed for the first few frames, as the reference
         // implementation does through `min_new_tokens`.
         self.write_bias(MIN_NEW_TOKENS == 0);
 
-        let hidden = if self.graph_talker {
-            let graphs = self.talker_graphs.as_ref().expect("just prepared");
-            let state = &mut *graphs.state.borrow_mut();
+        let hidden = {
+            let step = self.talker_step.as_ref().expect("just prepared");
+            let state = &mut *step.state.borrow_mut();
             self.model
                 .talker
                 .model
                 .transformer
                 .forward(embeds, 0, &mut state.transformer)
-        } else {
-            self.talker_state.reset();
-            self.model
-                .talker
-                .model
-                .transformer
-                .forward(embeds, 0, &mut self.talker_state)
         };
         self.refresh_noise();
-        self.model.talker.sample_code0(
+        let (code, first) = self.model.talker.sample_code0(
             hidden.narrow(1, prefix_len - 1, 1),
-            &mut self.frame.borrow_mut(),
+            &self.frame.borrow(),
             &config.sampling,
             config.repetition_penalty,
         );
+        self.start_frame(code, first, config.repetition_penalty);
         let mut frames = Vec::new();
         for step in 0..config.max_new_tokens {
             self.refresh_noise();
-            self.predict_codes(&config.subtalker_sampling);
-            let frame = self.read_codes();
+            self.predict_codes();
+            let more = step + 1 < config.max_new_tokens;
+            // The codes are read in stream order, before anything queued after them, and the
+            // talker's step for the next frame is queued before the host has them: the step
+            // needs only what the frame left on the device, so the device runs it while the
+            // codes travel, rather than waiting on the round trip. It is wasted when the frame
+            // ends the speech or the caller stops.
+            let read = start_read(self.frame.borrow().codes.clone());
+            if more {
+                self.advance_talker(step, prefix_len, (&trailing, &tts_pad), config);
+            }
+            let frame = finish_read(read);
             let code0 = frame[0];
             if code0 == eos {
                 break;
             }
-            generated.push(code0);
             let keep_going = on_frame(&frame);
             frames.push(frame);
-            if keep_going.is_break() {
+            if keep_going.is_break() || !more {
                 break;
-            }
-            if step + 1 == config.max_new_tokens {
-                break;
-            }
-            if step + 1 == MIN_NEW_TOKENS {
-                self.write_bias(true);
-            }
-            // The next talker input is the sum of the frame embeddings and of the next text
-            // token if any, of the padding embedding otherwise. The step samples the first
-            // code of the next frame.
-            let text = if step < trailing_len {
-                trailing.clone().narrow(1, step, 1)
-            } else {
-                tts_pad.clone()
-            };
-            let input = self.frame.borrow().acc.clone() + text;
-            if self.graph_talker {
-                self.talker_step(input, prefix_len + step, config, &generated);
-            } else {
-                let hidden = self.model.talker.model.transformer.forward(
-                    input,
-                    prefix_len + step,
-                    &mut self.talker_state,
-                );
-                self.model.talker.sample_code0(
-                    hidden,
-                    &mut self.frame.borrow_mut(),
-                    &config.sampling,
-                    config.repetition_penalty,
-                );
             }
         }
         Ok(frames)
+    }
+
+    /// Queues the talker's step after frame `step`, which samples the first code of the next
+    /// frame: its input is the sum of the frame embeddings and of the next text token if any,
+    /// of the padding embedding otherwise.
+    fn advance_talker(
+        &mut self,
+        step: usize,
+        prefix_len: usize,
+        (trailing, tts_pad): (&Tensor<3>, &Tensor<3>),
+        config: &GenerationConfig,
+    ) {
+        if step + 1 == MIN_NEW_TOKENS {
+            self.write_bias(true);
+        }
+        let text = if step < trailing.dims()[1] {
+            trailing.clone().narrow(1, step, 1)
+        } else {
+            tts_pad.clone()
+        };
+        let input = self.frame.borrow().acc.clone() + text;
+        self.talker_step(input, prefix_len + step, config);
+    }
+
+    /// Runs the talker's prefix pass over `rows` positions of zeros, into a cache sized as a
+    /// prompt of that length sizes it, and waits for it.
+    ///
+    /// The prefix pass takes its shapes from the length of the prompt, and that length depends
+    /// on more than the text: a description, a cloned voice's reference, the language. A
+    /// warm-up runs this at the lengths a prompt can reach rather than building prompts that
+    /// happen to reach them; the values do not matter to what gets compiled and tuned.
+    pub fn warm_up_prefix(&mut self, rows: usize, config: &GenerationConfig) {
+        self.prepare_talker(rows, config);
+        let hidden_size = self.config.talker_config.hidden_size;
+        let embeds = Tensor::<3>::zeros([1, rows, hidden_size], (&self.device, self.dtype));
+        let step = self.talker_step.as_ref().expect("just prepared");
+        let hidden = self.model.talker.model.transformer.forward(
+            embeds,
+            0,
+            &mut step.state.borrow_mut().transformer,
+        );
+        let _ = hidden.narrow(1, rows - 1, 1).into_data();
+    }
+
+    /// Drops the talker's step and its cache, for the next generation to size them from its
+    /// own prompt: a warm-up's [`GenerationConfig::min_capacity`] is not kept for a request.
+    pub fn release_talker(&mut self) {
+        self.talker_step = None;
     }
 
     /// The dtype the talker runs in.
     pub fn dtype(&self) -> DType {
         self.dtype
     }
+}
+
+/// Starts reading the codes of the frame just generated, the one round trip of a frame, now, in
+/// stream order: an ordinary read copies the bytes only once they are first looked at, after
+/// whatever was queued meanwhile, the next talker step included, which overwrites them.
+fn start_read(
+    codes: Tensor<1, Int>,
+) -> impl Future<Output = Result<TensorData, burn::tensor::ExecutionError>> {
+    // Eager reads are what a backend serving an async runtime does.
+    eager_reads(|| codes.into_data_async())
+}
+
+/// Held while [`eager_reads`] has every read of the process declared eager: the kind is one
+/// process-wide switch, so two threads flipping it at once would interleave, one's restore
+/// ending the other's eager read early or leaving every read eager for good.
+static EAGER_READS: Mutex<()> = Mutex::new(());
+
+/// Runs `read` with the reads it starts declared eager, then puts back the kind it found, on a
+/// panic too.
+///
+/// A per-read way to ask for an eager read in Burn, an option on `into_data_async` or a method
+/// of its own, would replace this flip of a global.
+fn eager_reads<T>(read: impl FnOnce() -> T) -> T {
+    /// Restores the kind when dropped, before it releases the lock.
+    struct Restore {
+        kind: RuntimeKind,
+        _held: MutexGuard<'static, ()>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            burn_std::set_runtime_kind(self.kind);
+        }
+    }
+    // A thread that panicked holding the lock has already put the kind back.
+    let held = EAGER_READS.lock().unwrap_or_else(PoisonError::into_inner);
+    let _restore = Restore {
+        kind: burn_std::runtime_kind(),
+        _held: held,
+    };
+    burn_std::set_runtime_kind(RuntimeKind::Async);
+    read()
+}
+
+/// The codes [`start_read`] was started on.
+fn finish_read(
+    read: impl Future<Output = Result<TensorData, burn::tensor::ExecutionError>>,
+) -> Vec<u32> {
+    burn::tensor::read_sync(read)
+        .expect("the device reads back the codes of a frame")
+        .iter::<i64>()
+        .map(|code| code as u32)
+        .collect()
 }
 
 fn ids_tensor(ids: &[u32], device: &Device) -> Tensor<2, Int> {
@@ -1618,5 +1928,172 @@ mod tests {
         );
         let err = table.rows(&[3], DType::F16).unwrap_err();
         assert!(err.contains("token 3"), "{err}");
+    }
+
+    /// Evaluation only, not for the patch: the speaker embedding of every 24 kHz mono s16 WAV
+    /// listed in `QWEN_TTS_SIM_LIST`, by the Base checkpoint in `QWEN_TTS_SIM_MODEL`, one JSON
+    /// line a file into `QWEN_TTS_SIM_OUT`.
+    #[test]
+    #[ignore = "evaluation tool"]
+    fn speaker_embeddings_of_wavs() {
+        use std::io::Write;
+        let (Ok(model), Ok(list), Ok(out)) = (
+            std::env::var("QWEN_TTS_SIM_MODEL"),
+            std::env::var("QWEN_TTS_SIM_LIST"),
+            std::env::var("QWEN_TTS_SIM_OUT"),
+        ) else {
+            eprintln!("QWEN_TTS_SIM_MODEL, QWEN_TTS_SIM_LIST and QWEN_TTS_SIM_OUT are not set");
+            return;
+        };
+        let dir = std::path::Path::new(&model);
+        let cfg: Config =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let device = crate::qwen3::test_device();
+        let read = Arc::new(AtomicU64::new(0));
+        let tts = Qwen3Tts::load(
+            &cfg,
+            &dir.join("model.safetensors"),
+            DType::F32,
+            &device,
+            &read,
+            None,
+        )
+        .unwrap();
+        let mut out = std::fs::File::create(out).unwrap();
+        for path in std::fs::read_to_string(list).unwrap().lines() {
+            let bytes = std::fs::read(path).unwrap();
+            // The data chunk of a canonical PCM WAV.
+            let mut at = 12;
+            let mut samples = Vec::new();
+            while at + 8 <= bytes.len() {
+                let id = &bytes[at..at + 4];
+                let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+                if id == b"data" {
+                    samples = bytes[at + 8..(at + 8 + len).min(bytes.len())]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.)
+                        .collect();
+                    break;
+                }
+                at += 8 + len + (len & 1);
+            }
+            let embedding: Vec<f32> = tts
+                .speaker_embedding(&samples)
+                .unwrap()
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec()
+                .unwrap();
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"path": path, "embedding": embedding})
+            )
+            .unwrap();
+        }
+    }
+
+    /// A checkpoint published as GGUF (`QWEN_TTS_TEST_GGUF_DIR`, a model directory with the
+    /// two files) holds the weights of its safetensors (`QWEN_TTS_TEST_SAFETENSORS_DIR`), on
+    /// the CPU, where both load dense: the codec embeddings exactly, since both are the bf16
+    /// checkpoint's; the text rows within what quantizing the folded table to `Q4_K` costs.
+    #[test]
+    #[ignore = "needs a checkpoint as safetensors and as GGUF"]
+    fn a_gguf_checkpoint_holds_its_safetensors_weights() {
+        let var = |name: &str| std::env::var(name).map(PathBuf::from).ok();
+        let (Some(st), Some(gg)) = (
+            var("QWEN_TTS_TEST_SAFETENSORS_DIR"),
+            var("QWEN_TTS_TEST_GGUF_DIR"),
+        ) else {
+            panic!("QWEN_TTS_TEST_SAFETENSORS_DIR and QWEN_TTS_TEST_GGUF_DIR are not set");
+        };
+        let device = crate::qwen3::test_device();
+        let config: Config =
+            serde_json::from_slice(&std::fs::read(st.join("config.json")).unwrap()).unwrap();
+        let codec: crate::qwen3::config::SpeechTokenizerConfig = serde_json::from_slice(
+            &std::fs::read(st.join("speech_tokenizer/config.json")).unwrap(),
+        )
+        .unwrap();
+        let read = Arc::new(AtomicU64::new(0));
+        let dtype = DType::F32;
+        let from_st = Qwen3Tts::load_as(
+            &config,
+            &st.join("model.safetensors"),
+            dtype,
+            &device,
+            &read,
+            (Precision::DENSE, None),
+            Kernels::Fused,
+        )
+        .unwrap();
+        let files = crate::qwen3::gguf::files_in(&gg).unwrap();
+        let source = Arc::new(
+            crate::qwen3::gguf::GgufCheckpoint::open(&files, &config, &codec, &read).unwrap(),
+        );
+        let from_gguf = Qwen3Tts::load_gguf(&config, &source, dtype, &device, &read).unwrap();
+
+        let values = |t: Tensor<3>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let tc = &config.talker_config;
+        let ids: Vec<u32> = (0..tc.vocab_size as u32).step_by(7).collect();
+        assert_eq!(
+            values(from_st.codec_embed(&ids)),
+            values(from_gguf.codec_embed(&ids)),
+            "the talker's codec embedding"
+        );
+        let groups = tc.num_code_groups;
+        let codes: Vec<u32> = (0..4 * groups as u32).map(|i| (i * 131) % 2048).collect();
+        assert_eq!(
+            values(from_st.frames_embed(&codes).unwrap()),
+            values(from_gguf.frames_embed(&codes).unwrap()),
+            "the code predictor's codec embeddings"
+        );
+        // "Hello, world." and a few tokens from all over the vocabulary.
+        let text: Vec<u32> = [
+            9707, 11, 1879, 13, 151_644, 151_645, 77_091, 198, 100_000, 3,
+        ]
+        .into_iter()
+        .filter(|&id| (id as usize) < tc.text_vocab_size)
+        .collect();
+        let (a, b) = (
+            values(from_st.text_embed(&text).unwrap()),
+            values(from_gguf.text_embed(&text).unwrap()),
+        );
+        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let diff: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+        let relative = norm(&diff) / norm(&a);
+        // About 0.09 for the 1.7B CustomVoice file: Q4_K's error on the folded rows. A row
+        // mapped wrongly would be as far as the rows themselves, about 1.4.
+        eprintln!("text rows: relative error {relative:.4}");
+        assert!(relative < 0.12, "the text rows are {relative} apart");
+
+        // A Base checkpoint's speaker encoder: the bf16 weights of the safetensors, so the
+        // same embedding of a reference recording (`QWEN_TTS_TEST_REFERENCE`).
+        if from_st.has_speaker_encoder() {
+            assert!(from_gguf.has_speaker_encoder());
+            let pcm = crate::qwen3::test_reference();
+            let embed = |tts: &Qwen3Tts| {
+                tts.speaker_embedding(&pcm)
+                    .unwrap()
+                    .into_data()
+                    .convert::<f32>()
+                    .try_into_vec::<f32>()
+                    .unwrap()
+            };
+            let (a, b) = (embed(&from_st), embed(&from_gguf));
+            let dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let cosine = dot / (norm(&a) * norm(&b));
+            let diff: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+            eprintln!(
+                "speaker embedding: cosine {cosine:.6}, relative error {:.2e}",
+                norm(&diff) / norm(&a)
+            );
+            assert!(
+                cosine > 0.9999,
+                "the speaker embeddings' cosine is {cosine}"
+            );
+        }
     }
 }

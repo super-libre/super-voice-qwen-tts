@@ -7,27 +7,62 @@ Foundation, either version 3 of the License, or (at your option) any later
 version. See LICENSE for the full text.
 
 This backend derives from the third-party work below. Nothing in this list is
-redistributed in this repository or in its release archives: the model code is
-compiled in from a pinned dependency, and the weights are downloaded by the
-Super Voice daemon on the user's machine.
+redistributed in this repository or in its release archives: the inference
+framework is compiled in from pinned dependencies, and the weights are
+downloaded by the Super Voice daemon on the user's machine.
+
+
+## Burn — MIT / Apache-2.0
+
+Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
+https://github.com/tracel-ai/burn
+
+The inference framework, and the Qwen3-TTS model itself. `src/qwen3` is
+vendored from the `qwen3-tts` example of https://github.com/jorge-menjivar/burn
+(branch `qwen3-tts`, revision 9cd83cc49): the talker, the code predictor, the
+12 Hz codec encoder and decoder, and the ECAPA-TDNN speaker encoder (see the
+provenance note in `src/qwen3/mod.rs`). Burn itself is pinned to the same fork
+at revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch
+`wip/asr-combined`), which adds `burn-kquant`: the Q4_K and Q6_K blocks the
+talker computes with, and the reader of llama.cpp GGUF files. Its quantizer
+and the Q4_K_M placement follow llama.cpp's (MIT, Copyright (c) 2023-2024 The
+ggml authors, https://github.com/ggml-org/llama.cpp). The CubeCL and cubek
+Burn builds against are pinned to forks too:
+https://github.com/jorge-menjivar/cubecl at revision
+d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4 (`wip/cubecl-coal-new`) and
+https://github.com/jorge-menjivar/cubek at revision
+0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both
+MIT / Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
+Contributors.
 
 
 ## candle — Apache-2.0 / MIT
 
 Copyright (c) 2023 Hugging Face. https://github.com/huggingface/candle
 
-The inference framework, and the Qwen3-TTS model itself: the talker, the code
-predictor, the 12 Hz codec encoder and decoder, and the ECAPA-TDNN speaker
-encoder live in `candle-transformers::models::qwen3_tts`. This backend supplies
-the file layout, the protocol, and the streaming, and calls that model for
-everything else. A later Qwen generation served here would come from that crate
-the same way.
-
-It is pinned to https://github.com/jorge-menjivar/candle at revision
-8803b62d16965211e777e6ca9232d70cf81b11f6, which is upstream candle plus the
-`qwen3_tts` module. `src/model.rs` follows the structure of that revision's
+This backend ran candle's `qwen3_tts` model
+(https://github.com/jorge-menjivar/candle at revision
+8803b62d16965211e777e6ca9232d70cf81b11f6) before it moved to Burn.
+`src/model.rs` keeps the structure of that revision's
 `candle-examples/examples/qwen3-tts/main.rs`, in particular the chunked decode
 with left context that makes streamed audio identical to a single decode.
+
+
+## llama.cpp — MIT
+
+Copyright (c) 2023-2024 The ggml authors. https://github.com/ggml-org/llama.cpp
+
+The CustomVoice and VoiceDesign models are downloaded as GGUF files that were
+made with llama.cpp at commit b8d32bd4fb5af838843a6616776b9a44dc3ac0b3:
+`convert_hf_to_gguf.py` wrote the talker in bf16 and its `mmproj` (the code
+predictor and the codec's decoder), and `llama-quantize` made the talker's
+Q4_K_M. At that commit the converter stops on checkpoints without a speaker
+encoder, so a small fix of ours to `conversion/qwen3tts.py` writes only the
+generation side for them. The Base models' GGUF files were made the same way
+with unmodified llama.cpp at commit 9f7ebbcb92adac5dda02cd4ed6d92e3d796f4567,
+whose converter also writes the speech tokenizer's encoder that cloning needs.
+`src/qwen3/gguf.rs` reads the files in that layout and undoes the converter's
+changes to the tensors.
 
 
 ## Fetched at runtime, not redistributed here
@@ -37,10 +72,20 @@ use, under their own terms; no part of them is contained in this repository or
 its release archives.
 
   * The Qwen3-TTS checkpoints this version serves —
-    `Qwen3-TTS-12Hz-0.6B-CustomVoice`,
-    `Qwen3-TTS-12Hz-1.7B-CustomVoice` and `Qwen3-TTS-12Hz-1.7B-VoiceDesign`,
-    each with the Qwen3-TTS-Tokenizer-12Hz codec — from
-    https://huggingface.co/Qwen. Apache-2.0. Copyright Alibaba Cloud, Qwen team.
+    `Qwen3-TTS-12Hz-0.6B-CustomVoice`, `Qwen3-TTS-12Hz-1.7B-CustomVoice`,
+    `Qwen3-TTS-12Hz-1.7B-VoiceDesign`, `Qwen3-TTS-12Hz-0.6B-Base` and
+    `Qwen3-TTS-12Hz-1.7B-Base`, each with the Qwen3-TTS-Tokenizer-12Hz codec —
+    from https://huggingface.co/Qwen. Apache-2.0. Copyright Alibaba Cloud, Qwen
+    team. Their configuration files come from Qwen's repositories.
+  * Their weights as the GGUF conversions described under llama.cpp,
+    published by Super Libre under the same license:
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF,
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF,
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-VoiceDesign-GGUF,
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-0.6B-Base-GGUF and
+    https://huggingface.co/super-libre/Qwen3-TTS-12Hz-1.7B-Base-GGUF.
+    Apache-2.0, as the original models; converted and quantized, and not made
+    by or affiliated with the Qwen team.
   * The `tokenizer.json` of https://huggingface.co/Qwen/Qwen3-0.6B, Apache-2.0.
     The TTS repositories ship `vocab.json` and `merges.txt` but no assembled
     tokenizer, and the two vocabularies are the same one.
