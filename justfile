@@ -91,9 +91,12 @@ clean-all: clean
 
 # Runs a clippy check — mirrors Super Voice's lint. Twice: the default Vulkan
 # build, and the `flex` one the tests run on, whose device arm only it compiles.
-check *args:
+check *args: (clippy args) (clippy "--no-default-features --features flex" args)
+
+# One clippy run, on the build the arguments pick: the Metal one, for
+# instance, which `check`'s pair cannot reach from Linux.
+clippy *args:
     cargo clippy --all-targets {{ args }} -- -W clippy::pedantic -D warnings -D unused_must_use
-    cargo clippy --all-targets --no-default-features --features flex {{ args }} -- -W clippy::pedantic -D warnings -D unused_must_use
 
 # Runs a clippy check with JSON message format (consumed by clippy-sarif in CI)
 check-json: (check '--message-format=json')
