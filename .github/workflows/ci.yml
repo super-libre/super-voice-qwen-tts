@@ -95,6 +95,40 @@ jobs:
       - name: Run clippy
         run: just check
 
+  # aarch64 Linux, on GitHub's ARM runner: the release ships a Vulkan build for
+  # it, and nothing else here builds for ARM. It lints that build and the CPU
+  # one the tests use, and runs the suite on the CPU backend; the Vulkan build's
+  # tests would need a GPU the runner does not have.
+  linux-arm:
+    name: Linux (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run clippy (Vulkan and CPU)
+        run: just check
+
+      - name: Run tests (CPU)
+        run: just test
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
