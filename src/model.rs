@@ -116,18 +116,57 @@ const DEEP_WARM_UP_FRAMES: usize = 375;
 /// five characters, up to about four hundred. The kernels are tuned per power
 /// of two of that length, so these are the powers of two the ladder's English
 /// prompts miss, up to the longest a request within the manifest's
-/// `max_input_chars` of 500 makes behind any of the designs.
+/// `max_input_chars` of 500 makes behind any of the designs. A prompt past
+/// 512 positions, which only a description or instructions of hundreds of
+/// tokens make, tunes its length on first use.
 ///
-/// Each one costs a first load a minute or two of compiling on CUDA, so a
-/// checkpoint warms only the ones its own prompts reach: none below its
-/// shortest, see [`QwenTts::shortest_prefix`]. A prompt past 512 positions,
-/// which only a description or instructions of hundreds of tokens make, tunes
-/// its length on first use.
+/// Every checkpoint warms all of them, 16 too where no prompt is that short:
+/// tuning a row compiles every candidate at its length, and some of those
+/// kernels are the ones a prompt in another row's span runs. Without 16, the
+/// first prompt of about fifty positions behind a design compiled an
+/// attention kernel after the load, three seconds of a short sentence's time
+/// to first audio on CUDA.
 const WARM_UP_PREFIX_ROWS: [usize; 4] = [16, 32, 256, 512];
 
-/// The shortest text a request carries, a token, which
-/// [`QwenTts::shortest_prefix`] measures a checkpoint's shortest prompt by.
-const SHORTEST_TEXT: &str = "Yes";
+/// Long texts the warm-up generates a chunk of on a first load, with the
+/// language each is spoken in: plain English of about six hundred
+/// characters, which is between 128 and 256 positions behind a design and in
+/// a speaker's voice both, and Chinese that is between 256 and 512.
+///
+/// The prefix rows tune those lengths, but on zeros, at a power of two, and
+/// through the talker alone. A real prompt in their span also runs the text
+/// projection and the fusions around it at its own length, and on CUDA those
+/// compiled half a dozen kernels, five or six seconds, inside the first long
+/// English request and one more, a second and a half, inside the first long
+/// Chinese one. A chunk of each compiles them here.
+const WARM_UP_LONG_TEXTS: [(&str, &str); 2] = [
+    (
+        "en",
+        "\
+    We went to the market early on Saturday to buy bread, eggs and some fresh fruit for the \
+    week. The man at the first stand told us that the apples came from a farm just up the \
+    road, so we took a bag of them and a jar of honey too. On the way home it started to \
+    rain, and we had to wait under the old bridge for a while until it stopped. By the time \
+    we got back the kids were up and asking for pancakes, so we made a big stack and ate \
+    them all with the honey. Then we all went back to bed. When we woke up again it was \
+    almost noon, the rain was gone and the sun was out over the fields.",
+    ),
+    (
+        "zh",
+        "\
+    星期六一大早，我们去市场买面包、鸡蛋和这个星期要吃的新鲜水果。第一个摊位的老板告\
+    诉我们，这些苹果是从路那头的农场摘来的，所以我们买了一袋，又买了一罐蜂蜜。回家的\
+    路上下起了雨，我们只好在老桥下面等了一会儿，直到雨停。等我们回到家，孩子们已经起\
+    床了，吵着要吃煎饼，于是我们做了一大摞，配着蜂蜜全吃光了。下午天晴了，我们带着孩\
+    子去河边散步，看见几个老人在钓鱼，还有一群鸭子在水里游来游去。孩子们把剩下的面包\
+    撕成小块喂给鸭子，鸭子们抢得很热闹。傍晚的时候，邻居送来一篮自己种的西红柿和黄瓜\
+    ，我们留她一起吃晚饭。大家聊起小时候的事情，一直聊到很晚才散。第二天早上，我们把\
+    院子打扫干净，又给花浇了水，然后坐在门口喝茶，看太阳慢慢升起来。中午我们去镇上的\
+    书店，孩子们各挑了一本画册，我买了一本讲种菜的书。回来的公交车上人不多，我们坐在\
+    最后一排，看着窗外的田地和远处的山。到家以后，大家都有点累了，就早早地洗了澡，躺\
+    在床上听着外面的虫叫声睡着了。这样的周末虽然简单，却让人觉得很踏实。",
+    ),
+];
 
 /// Sizes of the talker's cache the warm-up decodes a few frames at.
 ///
@@ -526,7 +565,7 @@ const WARM_UP_CACHE_ENTRIES: u64 = if !BUILDS_KERNELS {
 } else if cfg!(feature = "rocm") {
     1226
 } else {
-    2615
+    4624
 };
 
 /// Layers of the talker, and of its code predictor, that a kernel build keeps,
@@ -543,10 +582,10 @@ const BUILD_LAYERS: usize = 2;
 /// kernel cached.
 fn warm_up_work(phase: Phase) -> u64 {
     let ladder = WARM_UP_LENGTHS.len() * (STREAM_CHUNK_FRAMES + 1);
-    // The cloned voices' rungs only count for a checkpoint that clones, and
-    // the prefix rows for one whose prompts reach them; one that does not ends
-    // its step that much early.
+    // The cloned voices' rungs only count for a checkpoint that clones; one
+    // that does not ends its step that much early.
     let lengths = WARM_UP_PREFIX_ROWS.len()
+        + WARM_UP_LONG_TEXTS.len() * (STREAM_CHUNK_FRAMES + 1)
         + (WARM_UP_CAPACITIES.len() + ICL_WARM_UP.len()) * (CAPACITY_WARM_UP_FRAMES + 1);
     match phase {
         Phase::InitialSetup => {
@@ -554,17 +593,6 @@ fn warm_up_work(phase: Phase) -> u64 {
         }
         Phase::Loading => ladder as u64,
     }
-}
-
-/// The rows of [`WARM_UP_PREFIX_ROWS`] a checkpoint whose shortest prompt is
-/// `shortest` positions reaches: the power of two that prompt is tuned at and
-/// every one above it. All of them when the shortest is not known.
-fn prefix_rows(shortest: Option<usize>) -> Vec<usize> {
-    let least = shortest.map_or(0, usize::next_power_of_two);
-    WARM_UP_PREFIX_ROWS
-        .into_iter()
-        .filter(|&rows| rows >= least)
-        .collect()
 }
 
 /// The type the talker computes in on `device`.
@@ -1720,20 +1748,43 @@ impl QwenTts {
     }
 
     /// The prompt lengths and cache sizes the ladder's prompts do not reach:
-    /// the prefix pass at each of [`WARM_UP_PREFIX_ROWS`] this checkpoint's
-    /// prompts reach, see [`prefix_rows`], then a few frames at each of
+    /// the prefix pass at each of [`WARM_UP_PREFIX_ROWS`], a chunk of each of
+    /// [`WARM_UP_LONG_TEXTS`], then a few frames at each of
     /// [`WARM_UP_CAPACITIES`]. The talker's step goes after, for the next
     /// request to size its cache from its own prompt. Counts its work into
     /// `frames` and returns whether it ran to the end.
     fn warm_up_lengths(&mut self, voice: Requested<'_>, frames: &AtomicU64) -> bool {
         let start = std::time::Instant::now();
         let generation = GenerationConfig::default();
-        let shortest = self.shortest_prefix(voice);
-        let rows = prefix_rows(shortest);
-        for &rows in &rows {
+        for rows in WARM_UP_PREFIX_ROWS {
             self.talker.warm_up_prefix(rows, &generation);
             frames.fetch_add(1, Ordering::Relaxed);
         }
+        let rows = start.elapsed();
+        for (language, text) in WARM_UP_LONG_TEXTS {
+            let prepared = match self.prepare(text, voice, None, Some(language), None, None) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("skipping the rest of the warm-up: {e}");
+                    return false;
+                }
+            };
+            // Sized from its own prompt, as a request's is.
+            self.talker.release_talker();
+            let mut generated = 0_usize;
+            let keep_going = || {
+                generated += 1;
+                frames.fetch_add(1, Ordering::Relaxed);
+                generated <= STREAM_CHUNK_FRAMES
+            };
+            let outcome = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true);
+            if let Err(e) = outcome {
+                log::warn!("the warm-up failed on a long text: {e:#}");
+                self.talker.release_talker();
+                return false;
+            }
+        }
+        let long = start.elapsed().saturating_sub(rows);
         let text: String = WARM_UP_TEXT.chars().take(WARM_UP_LENGTHS[0]).collect();
         let prepared = match self.prepare(&text, voice, None, Some("en"), None, None) {
             Ok(p) => p,
@@ -1760,37 +1811,14 @@ impl QwenTts {
         }
         self.talker.release_talker();
         log::info!(
-            "warmed prompt lengths {rows:?} (the shortest prompt {}) and {} cache sizes up in {:.1?}",
-            shortest.map_or_else(|| "unknown".to_string(), |s| format!("{s} positions")),
+            "warmed {} prompt lengths in {rows:.1?}, {} long texts in {long:.1?} and {} cache sizes, \
+             {:.1?} in all",
+            WARM_UP_PREFIX_ROWS.len(),
+            WARM_UP_LONG_TEXTS.len(),
             WARM_UP_CAPACITIES.len(),
             start.elapsed()
         );
         true
-    }
-
-    /// The fewest positions a prompt of this checkpoint takes: a text of
-    /// [`SHORTEST_TEXT`] in `voice`, the voice the warm-up speaks in, and for a
-    /// VoiceDesign checkpoint in each of its designs too, with no language
-    /// named, which takes a position fewer than naming one. A description or
-    /// instructions written for a request can make one shorter still; that
-    /// one tunes its length on first use. `None` if no such prompt can be
-    /// built.
-    fn shortest_prefix(&self, voice: Requested<'_>) -> Option<usize> {
-        let designs: &[(&str, &str, &str)] = if self.kind == Kind::VoiceDesign {
-            &voices::DESIGNS
-        } else {
-            &[]
-        };
-        std::iter::once(voice)
-            .chain(designs.iter().map(|&(id, _, _)| Requested::Speaker(id)))
-            .filter_map(|voice| {
-                let prepared = self
-                    .prepare(SHORTEST_TEXT, voice, None, None, None, None)
-                    .ok()?;
-                let prompt = Self::talker_prompt(&self.voices, &prepared).ok()?;
-                self.talker.prefix_len(&prompt).ok()
-            })
-            .min()
     }
 
     /// Generations in the voice `uuid` with an invented recording and
@@ -2829,18 +2857,6 @@ mod tests {
         );
     }
 
-    /// A checkpoint warms the prefix rows from its shortest prompt's power of
-    /// two up: a speaker's one-word prompt reaches the first, a design's,
-    /// whose description alone is twenty tokens, does not.
-    #[test]
-    fn the_prefix_rows_start_at_the_shortest_prompt() {
-        assert_eq!(prefix_rows(Some(12)), [16, 32, 256, 512]);
-        assert_eq!(prefix_rows(Some(16)), [16, 32, 256, 512]);
-        assert_eq!(prefix_rows(Some(31)), [32, 256, 512]);
-        assert_eq!(prefix_rows(Some(33)), [256, 512]);
-        assert_eq!(prefix_rows(None), WARM_UP_PREFIX_ROWS);
-    }
-
     /// The last prefix row holds the longest prompt a request makes: the
     /// longest design's description and the manifest's `max_input_chars` of
     /// the scripts that take the most tokens a character, plus the template
@@ -2888,6 +2904,45 @@ mod tests {
                 longest <= last,
                 "{max_chars} characters behind the longest design make {longest} positions, past {last}"
             );
+        }
+    }
+
+    /// Each long text lands in the span of the prefix row it is there for,
+    /// behind every design and with no description, as a speaker's prompt:
+    /// the English between 128 and 256 positions, the Chinese between 256 and
+    /// 512, counting the template and the codec's prefix with a language named
+    /// (ten positions, eleven with a speaker). Skips without the tokenizer, see
+    /// `just test-tokenizer`.
+    #[test]
+    fn each_long_warm_up_text_lands_in_the_row_it_is_there_for() {
+        let path = std::env::var_os("SUPER_VOICE_TEST_TOKENIZER").map_or_else(
+            || {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/test-backend/tokenizer.json")
+            },
+            std::path::PathBuf::from,
+        );
+        let Ok(tokenizer) = Tokenizer::from_file(&path) else {
+            eprintln!(
+                "skipping: no tokenizer at {} — run `just test-tokenizer`",
+                path.display()
+            );
+            return;
+        };
+        let tokens = |s: &str| tokenizer.encode(s, false).expect("encodes").len();
+        for ((language, text), row) in WARM_UP_LONG_TEXTS.into_iter().zip([256, 512]) {
+            assert!(WARM_UP_PREFIX_ROWS.contains(&row));
+            let descriptions = voices::DESIGNS
+                .iter()
+                .map(|&(id, _, description)| (id, tokens(&prompt::instruct_text(description))));
+            for (id, description) in descriptions.chain([("a speaker", 0)]) {
+                let positions = description + tokens(text) + 10;
+                assert_eq!(
+                    positions.next_power_of_two(),
+                    row,
+                    "the {language} text behind {id} is {positions} positions"
+                );
+            }
         }
     }
 

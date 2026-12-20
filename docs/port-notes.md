@@ -52,7 +52,7 @@ kernel cache from empty, tuning results and compiled kernels both:
 
 | Accelerator | Entries | Measured with |
 |---|---|---|
-| CUDA | 2615 | 1.7B CustomVoice, RTX 3090 (0.6B writes as many: 2614 on 2026-10-16) |
+| CUDA | 4624 | 1.7B VoiceDesign, RTX 3090: 4592 and 4656 on 2026-12-20, with the prefix rows and long texts |
 | Vulkan | 1409 | 1.7B CustomVoice, RTX 3090 (0.6B: 1413 on 2026-10-16) |
 | ROCm | 1226 | 0.6B CustomVoice, AMD BC-250 (gfx1013) |
 | Metal | 822 | 0.6B CustomVoice, Apple M2 |
