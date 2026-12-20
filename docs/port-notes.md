@@ -43,7 +43,8 @@ one long generation (`model::WARM_UP_LENGTHS`, `model::DEEP_WARM_UP_FRAMES`).
   with 0.6B CustomVoice, measured 2026-10-16, it took 2.3–2.8 s against a warm
   cache. Against an empty one it took 360–395 s on CUDA and 97–100 s on Vulkan.
   `model::DEEP_WARM_UP_THRESHOLD`, 10 s, sits between the two.
-- **A cold first load.** Over six minutes on CUDA on the RTX 3090.
+- **A cold first load.** About 16 minutes on CUDA for 1.7B VoiceDesign in
+  4-bit on the RTX 3090, measured 2026-12-20.
 
 ## Kernel cache and load progress
 
