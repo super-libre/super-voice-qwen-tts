@@ -640,7 +640,30 @@ fn select_device(requested: Option<&str>) -> (Device, &'static str) {
     );
 }
 
-/// Point `CubeCL`'s kernel cache at the directory the daemon granted.
+/// The most memory one of `CubeCL`'s throughput probes may take. Without a bound
+/// a first load's bandwidth probes allocate two buffers of 1 GiB each on top of
+/// the model.
+const MAX_PROBE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most scratch a tune reads before each timing, to clear the GPU's
+/// last-level cache. No GPU runtime reports that cache's size, so without a
+/// bound the read is 256 MiB, held on top of the model while a first load
+/// tunes. 64 MiB is still more than the last-level cache of most GPUs.
+const MAX_COLD_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most memory an attention candidate may ask for its partial results and
+/// still be raced. An attention split along its keys keeps one for each split,
+/// and a tune holds enough for the largest candidate it races.
+const MAX_WORKSPACE_BYTES: u64 = 80 * 1024 * 1024;
+
+/// The stack a CUDA thread keeps, and the most a raced candidate may spill to
+/// it. The driver reserves the stack for every thread the GPU can hold: its
+/// own default, 1 KiB, takes 123 MiB of an RTX 3090. A kernel that needs more
+/// raises it when it launches, and a memory cleanup lowers it again.
+const MIN_STACK_BYTES: u64 = 32;
+
+/// Point `CubeCL`'s kernel cache at the directory the daemon granted, and bound
+/// the memory its tuning takes.
 ///
 /// `CubeCL` compiles every kernel it meets at runtime — a few hundred of them,
 /// about twenty seconds — and keeps them on disk so only the first run of a
@@ -657,6 +680,35 @@ pub fn configure_kernel_cache(cache_dir: Option<&Path>) {
 
     let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
     config.compilation.cache = true;
+    // What a first load's tuning may hold on top of the model. The
+    // environment's own values, read above, win:
+    // CUBECL_THROUGHPUT_PROBE_MAX_BYTES, CUBECL_AUTOTUNE_COLD_READ_MAX_BYTES,
+    // CUBECL_AUTOTUNE_WORKSPACE_MAX_BYTES, CUBECL_MIN_STACK_BYTES and
+    // CUBECL_MAX_RACED_SPILL_BYTES.
+    config
+        .throughput
+        .max_probe_bytes
+        .get_or_insert(MAX_PROBE_BYTES);
+    config
+        .autotune
+        .max_cold_read_bytes
+        .get_or_insert(MAX_COLD_READ_BYTES);
+    config
+        .autotune
+        .max_workspace_bytes
+        .get_or_insert(MAX_WORKSPACE_BYTES);
+    if cfg!(feature = "cuda") {
+        // One attention candidate spills 6984 bytes a thread: launching it in
+        // a race would take 840 MiB of an RTX 3090.
+        config
+            .compilation
+            .min_stack_bytes
+            .get_or_insert(MIN_STACK_BYTES);
+        config
+            .compilation
+            .max_raced_spill_bytes
+            .get_or_insert(MIN_STACK_BYTES);
+    }
     if let Some(dir) = cache_dir {
         config.environment.path = CacheConfig::Directory(dir.to_path_buf());
         let _ = CACHE_DIR.set(dir.to_path_buf());

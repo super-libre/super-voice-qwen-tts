@@ -34,10 +34,10 @@
     bytes = "1"
     # The model in `src/qwen3` is Burn's, vendored from this fork's `qwen3-tts`
     # example (see that module's provenance note). Burn is pinned by revision,
-    # to the tip of the fork's `wip/burn-kquant-windows` branch, the rev every
+    # to the tip of the fork's `wip/burn-cold-read-budget` branch, the rev every
     # Super Voice GGUF backend pins: upstream Burn main plus what the fork
-    # carries. It is `wip/asr-combined` plus a fix that lets the GGUF reader
-    # build on Windows.
+    # carries. It is `wip/asr-combined`, a fix that lets the GGUF reader build
+    # on Windows, and bounds on the GPU memory tuning takes.
     # This backend uses its fusion fix, `burn-kquant`, attention
     # over a cache with the step's own keys appended, and the `rms_norm` and
     # `rotary_encoding` ops. `burn` has no stability guarantee between
@@ -49,24 +49,24 @@
     # generation instead of one per CUDA compute capability.
     burn = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         features = ["default", "cubecl"]
     }
     burn-cubecl = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         features = ["default"],
         optional = true
     }
     burn-fusion = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         features = ["default"],
         optional = true
     }
     burn-ir = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         optional = true
     }
     # Keeps the talker's and the code predictor's projections as Q4_K and Q6_K
@@ -77,20 +77,20 @@
     # (`src/qwen3/gguf.rs`).
     burn-kquant = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         default-features = false,
         features = ["gguf"]
     }
     burn-store = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         features = ["std", "safetensors"]
     }
     # Declares reads eager around the decode's code read, so that it is copied
     # before the next frame is queued (`src/qwen3/model.rs`).
     burn-std = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
+        rev = "85e0b7949942c6b8a4defb4eff22a4500098c393",
         default-features = false,
         features = ["std"]
     }
@@ -167,13 +167,11 @@
 [profile.dev.package.gemm-f16]
     opt-level = 1
 
-# The CubeCL and cubek the Burn fork's `wip/asr-combined` branch builds
-# against: each one's main plus the fork's branch (`wip/cubecl-coal-new`,
-# `wip/cubek-asr-combined`). A `[patch]` in Burn's own
-# manifest does not reach a build that merely depends on Burn — patches come
-# from the root of the crate being built — so this backend has to repeat them,
-# or it would build a different CubeCL and cubek than the fork was measured
-# on.
+# The CubeCL and cubek the Burn fork needs: each one's main plus the fork's
+# branch (`wip/pwen-cubecl-pin`, `wip/cubek-asr-combined`). A `[patch]` in
+# Burn's own manifest does not reach a build that merely depends on Burn —
+# patches come from the root of the crate being built — so this backend has to
+# name them itself, or it would build upstream's.
 #
 # The CubeCL fork keeps compiled kernels across runs by default, coalesces the
 # sliced memory pool's free slices lazily, lets the channel server take a
@@ -181,12 +179,18 @@
 # relaxed mode, so the device thread still serves other streams meanwhile,
 # and keeps a graph's replays from writing memory the pool handed out between
 # them on wgpu, which the decode's host writes between replays rely on.
+#
+# This CubeCL also keeps a first load's memory close to a later one's. A memory
+# cleanup gives the driver back what tuning left behind: oversized pages, the
+# kernels only a race launched and, on CUDA, the stack they raised. Tuning
+# itself stays within the budgets `src/model.rs` sets. And CUDA's kernels
+# compile in worker processes (`init_compiler_workers` in `main`).
 [patch."https://github.com/tracel-ai/cubecl"]
-    cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
-    cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+    cubecl = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-common = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-ir = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
+    cubecl-zspace = { git = "https://github.com/jorge-menjivar/cubecl", rev = "00aa737ae19321519ec3776a1fdb099615db5a1e" }
 
 # The cubek fork adds the cube staged registers matmul routine, appended keys
 # to split-keys decode attention, the rotary embedding routine with its RMS

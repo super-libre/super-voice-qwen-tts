@@ -713,7 +713,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "burn"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-core",
  "burn-derive",
@@ -731,7 +731,7 @@ dependencies = [
 [[package]]
 name = "burn-autodiff"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-std",
@@ -746,7 +746,7 @@ dependencies = [
 [[package]]
 name = "burn-backend"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-std",
  "cubecl",
@@ -765,7 +765,7 @@ dependencies = [
 [[package]]
 name = "burn-backend-extension"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -775,7 +775,7 @@ dependencies = [
 [[package]]
 name = "burn-core"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-backend-extension",
@@ -807,7 +807,7 @@ dependencies = [
 [[package]]
 name = "burn-cpu"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -818,7 +818,7 @@ dependencies = [
 [[package]]
 name = "burn-cubecl"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-cubecl-fusion",
@@ -838,7 +838,7 @@ dependencies = [
 [[package]]
 name = "burn-cubecl-fusion"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -856,7 +856,7 @@ dependencies = [
 [[package]]
 name = "burn-cuda"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -867,7 +867,7 @@ dependencies = [
 [[package]]
 name = "burn-dataset"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "csv",
  "derive-new",
@@ -885,7 +885,7 @@ dependencies = [
 [[package]]
 name = "burn-derive"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-einsum",
  "derive-new",
@@ -898,7 +898,7 @@ dependencies = [
 [[package]]
 name = "burn-dispatch"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-autodiff",
  "burn-backend",
@@ -914,12 +914,12 @@ dependencies = [
 [[package]]
 name = "burn-einsum"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 
 [[package]]
 name = "burn-flex"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "aligned-vec",
  "burn-backend",
@@ -939,7 +939,7 @@ dependencies = [
 [[package]]
 name = "burn-fusion"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-ir",
@@ -954,7 +954,7 @@ dependencies = [
 [[package]]
 name = "burn-instrument"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-fusion",
  "burn-instrument-macros",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "burn-instrument-macros"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -980,7 +980,7 @@ dependencies = [
 [[package]]
 name = "burn-ir"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-derive",
@@ -993,7 +993,7 @@ dependencies = [
 [[package]]
 name = "burn-kquant"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn",
  "burn-cubecl",
@@ -1005,7 +1005,7 @@ dependencies = [
 [[package]]
 name = "burn-linalg"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-autodiff",
  "burn-core",
@@ -1019,7 +1019,7 @@ dependencies = [
 [[package]]
 name = "burn-nn"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-core",
  "burn-linalg",
@@ -1029,7 +1029,7 @@ dependencies = [
 [[package]]
 name = "burn-optim"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-core",
  "burn-derive",
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "burn-pack"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-std",
  "byteorder",
@@ -1055,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "burn-remote"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -1077,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "burn-rocm"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -1088,7 +1088,7 @@ dependencies = [
 [[package]]
 name = "burn-router"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-fusion",
@@ -1104,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "burn-signal"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-autodiff",
  "burn-core",
@@ -1118,7 +1118,7 @@ dependencies = [
 [[package]]
 name = "burn-std"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1143,7 +1143,7 @@ dependencies = [
 [[package]]
 name = "burn-store"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-core",
  "burn-pack",
@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "burn-tensor"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-derive",
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "burn-train"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "async-channel",
  "burn-core",
@@ -1201,7 +1201,7 @@ dependencies = [
 [[package]]
 name = "burn-vision"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "aligned-vec",
  "bon",
@@ -1224,7 +1224,7 @@ dependencies = [
 [[package]]
 name = "burn-wgpu"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
@@ -1715,7 +1715,7 @@ dependencies = [
 [[package]]
 name = "cubecl"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1735,7 +1735,7 @@ dependencies = [
 [[package]]
 name = "cubecl-common"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -1759,7 +1759,7 @@ dependencies = [
 [[package]]
 name = "cubecl-core"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1789,7 +1789,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1811,7 +1811,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "crossbeam-utils",
@@ -1833,7 +1833,7 @@ dependencies = [
 [[package]]
 name = "cubecl-cuda"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1846,6 +1846,7 @@ dependencies = [
  "cudarc",
  "derive-new",
  "half",
+ "libc",
  "log",
  "serde",
 ]
@@ -1853,7 +1854,7 @@ dependencies = [
 [[package]]
 name = "cubecl-environment"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "async-channel",
  "backtrace",
@@ -1894,7 +1895,7 @@ dependencies = [
 [[package]]
 name = "cubecl-hip"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1927,7 +1928,7 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bumpalo",
  "cubecl-common",
@@ -1958,7 +1959,7 @@ dependencies = [
 [[package]]
 name = "cubecl-llvm"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -1978,7 +1979,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "darling 0.24.1",
  "derive-new",
@@ -1995,7 +1996,7 @@ dependencies = [
 [[package]]
 name = "cubecl-macros-internal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -2007,7 +2008,7 @@ dependencies = [
 [[package]]
 name = "cubecl-metal"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "block2",
  "bytemuck",
@@ -2031,7 +2032,7 @@ dependencies = [
 [[package]]
 name = "cubecl-monitoring"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -2044,7 +2045,7 @@ dependencies = [
 [[package]]
 name = "cubecl-opt"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cubecl-common",
  "cubecl-environment",
@@ -2065,7 +2066,7 @@ dependencies = [
 [[package]]
 name = "cubecl-runtime"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -2096,7 +2097,7 @@ dependencies = [
 [[package]]
 name = "cubecl-server"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -2124,7 +2125,7 @@ dependencies = [
 [[package]]
 name = "cubecl-spirv"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -2147,7 +2148,7 @@ dependencies = [
 [[package]]
 name = "cubecl-std"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cubecl-common",
  "cubecl-core",
@@ -2164,7 +2165,7 @@ dependencies = [
 [[package]]
 name = "cubecl-tile"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "cubecl-core",
  "cubecl-ir",
@@ -2178,7 +2179,7 @@ dependencies = [
 [[package]]
 name = "cubecl-wgpu"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "ash",
  "bytemuck",
@@ -2210,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "cubecl-zspace"
 version = "0.12.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/cubecl?rev=d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4#d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4"
+source = "git+https://github.com/jorge-menjivar/cubecl?rev=00aa737ae19321519ec3776a1fdb099615db5a1e#00aa737ae19321519ec3776a1fdb099615db5a1e"
 dependencies = [
  "serde",
  "smallvec",
@@ -5635,7 +5636,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "pytorch-reader"
 version = "0.23.0-pre.3"
-source = "git+https://github.com/jorge-menjivar/burn.git?rev=aa8ebc7edc454432fac08dfb1fe80890603800b6#aa8ebc7edc454432fac08dfb1fe80890603800b6"
+source = "git+https://github.com/jorge-menjivar/burn.git?rev=85e0b7949942c6b8a4defb4eff22a4500098c393#85e0b7949942c6b8a4defb4eff22a4500098c393"
 dependencies = [
  "byteorder",
  "crc32fast",
