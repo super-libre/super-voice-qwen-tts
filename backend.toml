@@ -359,9 +359,10 @@
     primary_language = "en"
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
-    # The 1.7B CustomVoice checkpoint's estimate: the same talker, code
-    # predictor and codec, so the same GGUF footprint (not measured on its own).
-    estimated_vram_bytes = 3758096384
+    # From the GGUF files. The process takes the most on a first load, which
+    # compiles and tunes the kernels: on an RTX 3090, 2.97 GiB with Vulkan and
+    # 2.83 GiB with CUDA. The larger plus 10%, rounded up to 0.1 GiB.
+    estimated_vram_bytes = 3543348019
     max_input_chars = 500
     output_sample_rate = 24000
     # Both kinds. `described` is what the checkpoint actually is — a voice id
