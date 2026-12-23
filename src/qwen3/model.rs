@@ -22,7 +22,7 @@ use burn_store::{FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, S
 
 use crate::qwen3::Kernels;
 use crate::qwen3::config::{Activation, CodePredictorConfig, Config, Dialect, TalkerConfig};
-use crate::qwen3::kquant::{QLinear, Weights};
+use crate::qwen3::kquant::{self, QLinear, Weights};
 use crate::qwen3::quantization::{
     BlockCache, CheckpointBlocks, Precision, Safetensors, ZeroBlocks,
 };
@@ -957,19 +957,26 @@ impl Qwen3Tts {
         // Never read as part of the load, the table counts as read, as from safetensors.
         read.fetch_add(text_table.bytes(), Ordering::Relaxed);
         // In the persistent pool, as from safetensors.
-        let (mut model, result) = device.memory_persistent_allocations((), |()| {
+        let (model, result) = device.memory_persistent_allocations((), |()| {
             let mut model = Model::init(cfg, model_weights, Kernels::Fused, true, device)?;
+            let packing = precision.any_blocks();
+            if packing {
+                model = kquant::pack_blocks(model, device);
+            }
             let tensors = source.talker_tensors(&blocks.taken(), dtype);
             let (tensors, _) = remapper(cfg)?.remap(tensors);
             let adapter = crate::qwen3::CheckpointAdapter.chain(FloatCastAdapter::to(dtype));
             let result = model.apply(tensors, None, Some(Box::new(adapter)), false);
+            if packing {
+                model = kquant::pack_dense(model, device);
+            }
+            model.pack_norms();
             Ok::<_, String>((model, result))
         })?;
         if let Some(error) = source.error() {
             return Err(error);
         }
         crate::qwen3::check_apply_result("talker", &result)?;
-        model.pack_norms();
         Ok(Self::assemble(cfg, model, text_table, dtype, device))
     }
 

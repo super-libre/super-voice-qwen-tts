@@ -23,6 +23,7 @@ use burn::tensor::ops::PadMode;
 use burn_store::{KeyRemapper, ModuleAdapter, ModuleSnapshot, SafetensorsStore};
 
 use crate::qwen3::config::{DecoderConfig, EncoderConfig, SpeechTokenizerConfig};
+use crate::qwen3::kquant;
 use crate::qwen3::transformer::{
     Attention, KvCache, LayerCache, LayerScale, RotarySlice, Step, Transformer, TransformerConfig,
     TransformerState,
@@ -1274,6 +1275,11 @@ impl SpeechTokenizer {
                 Some(Box::new(crate::qwen3::CheckpointAdapter)),
                 false,
             );
+            let model = if burn_kquant::available(device) {
+                kquant::pack_dense(model, device)
+            } else {
+                model
+            };
             Ok::<_, String>((model, result))
         })?;
         if let Some(error) = source.error() {

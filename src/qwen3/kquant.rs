@@ -15,10 +15,13 @@
 //! write. This module holds the layers that choose between them and the dense weights a CPU
 //! build, or `QWEN_TTS_WEIGHTS=dense`, keeps.
 
-use burn::module::{Param, ParamId};
+use std::collections::HashMap;
+
+use burn::module::{ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::nn::LinearConfig;
 use burn::prelude::*;
-use burn::tensor::{DType, TensorData};
+use burn::tensor::kind::Basic;
+use burn::tensor::{DType, Float, TensorData};
 
 /// Up to this many rows, a product with blocks is a matvec a row: the first pass of the code
 /// predictor has two, and unpacking every matrix it reads to multiply two rows would write and
@@ -272,5 +275,335 @@ impl QFused {
                 xs.clone().matmul(weight.transpose()).reshape(shape(width))
             })
             .collect()
+    }
+}
+
+/// The most bytes one packed buffer holds.
+const PACK_BYTES: usize = 32 << 20;
+
+/// Where each tensor starts in a packed buffer: a multiple of this many
+/// bytes, which every runtime's buffer offsets accept, so that each is a view
+/// of the buffer.
+const PACK_ALIGN_BYTES: usize = 4096;
+
+/// `module` with its tensors under [`PACK_BYTES`] moved into a few buffers of
+/// up to that size, each tensor a view of one: those of one type together.
+///
+/// A device allocation's size is rounded up by the driver: CUDA takes every one
+/// past 1 MiB in steps of 2 MiB, so one buffer a tensor took 200 MiB more than
+/// the 1.7B VoiceDesign model's weights on an RTX 3090. Packed, the rounding is
+/// paid once a buffer. Each buffer is filled from the tensors it replaces, which
+/// are dropped and handed back to the driver before the next is made, so a load
+/// holds one buffer more than its weights at most. The data and the kernels are
+/// the same: only where the weights live changes. A tensor past the size
+/// keeps its own buffer.
+///
+/// Call it inside the persistent window the weights were made in: the buffers
+/// go to that pool. A load packs its blocks before it makes its dense weights,
+/// and those with [`pack_dense`] after, so that the two are never both held
+/// unpacked; this one leaves the dense weights as they are, made or not.
+pub fn pack_blocks<M: Module>(module: M, device: &Device) -> M {
+    let mut found = Tensors::default();
+    module.visit(&mut found);
+    chunks(found.blocks)
+        .into_iter()
+        .fold(module, |module, chunk| {
+            replace(module, join(chunk, device), HashMap::new(), device)
+        })
+}
+
+/// [`pack_blocks`] for the dense weights of `module`, all of them made.
+pub fn pack_dense<M: Module>(module: M, device: &Device) -> M {
+    let mut found = Tensors {
+        dense: Some(Vec::new()),
+        ..Tensors::default()
+    };
+    module.visit(&mut found);
+    chunks(found.dense.unwrap_or_default())
+        .into_iter()
+        .fold(module, |module, chunk| {
+            replace(module, HashMap::new(), join(chunk, device), device)
+        })
+}
+
+/// A parameter's tensor, flat, as it lies in memory.
+struct Flat<K: Basic> {
+    id: ParamId,
+    tensor: Tensor<1, K>,
+}
+
+/// `tensors` in runs of one type that fit one packed buffer, those too large
+/// for one, or whose end no view can have, left out.
+fn chunks<K: Basic>(mut tensors: Vec<Flat<K>>) -> Vec<Vec<Flat<K>>> {
+    // Stable: those of one type stay in the module's order.
+    tensors.sort_by_key(|flat| format!("{:?}", flat.tensor.dtype()));
+    let mut chunks: Vec<Vec<Flat<K>>> = Vec::new();
+    let mut end = 0usize;
+    for flat in tensors {
+        let dtype = flat.tensor.dtype();
+        let bytes = flat.tensor.dims()[0] * dtype.size();
+        // A view's end needs 32-byte alignment.
+        if bytes >= PACK_BYTES || !bytes.is_multiple_of(32) {
+            continue;
+        }
+        let start = end.next_multiple_of(PACK_ALIGN_BYTES);
+        match chunks.last_mut() {
+            Some(chunk) if start + bytes <= PACK_BYTES && chunk[0].tensor.dtype() == dtype => {
+                chunk.push(flat);
+                end = start + bytes;
+            }
+            _ => {
+                chunks.push(vec![flat]);
+                end = bytes;
+            }
+        }
+    }
+    chunks
+}
+
+/// The tensors of `chunk` copied into one buffer, as views of it.
+fn join<K: Basic>(chunk: Vec<Flat<K>>, device: &Device) -> HashMap<ParamId, Tensor<1, K>> {
+    let dtype = chunk[0].tensor.dtype();
+    let align = PACK_ALIGN_BYTES / dtype.size();
+    let mut parts = Vec::with_capacity(2 * chunk.len());
+    let mut ranges = Vec::with_capacity(chunk.len());
+    let mut end = 0usize;
+    let pad = |parts: &mut Vec<_>, end: usize| {
+        let start = end.next_multiple_of(align);
+        if start > end {
+            parts.push(Tensor::empty([start - end], (device, dtype)));
+        }
+        start
+    };
+    for Flat { id, tensor } in chunk {
+        let start = pad(&mut parts, end);
+        let len = tensor.dims()[0];
+        ranges.push((id, start, len));
+        parts.push(tensor);
+        end = start + len;
+    }
+    pad(&mut parts, end);
+    let buffer = Tensor::cat(parts, 0);
+    ranges
+        .into_iter()
+        .map(|(id, start, len)| (id, buffer.clone().narrow(0, start, len)))
+        .collect()
+}
+
+/// `module` with the parameters named in `blocks` and `dense` replaced by those
+/// views, and the tensors they held handed back to the driver.
+fn replace<M: Module>(
+    module: M,
+    blocks: HashMap<ParamId, Tensor<1, Int>>,
+    dense: HashMap<ParamId, Tensor<1>>,
+    device: &Device,
+) -> M {
+    let mut views = Views {
+        blocks,
+        dense,
+        inside: Containers::default(),
+    };
+    let module = module.map(&mut views);
+    assert!(
+        views.blocks.is_empty() && views.dense.is_empty(),
+        "every packed tensor is a parameter"
+    );
+    // The copies run before the originals are handed back: fusion holds them
+    // until then.
+    if let Err(e) = device.sync() {
+        log::warn!("syncing the device while packing the weights failed: {e:?}");
+    }
+    device.memory_cleanup();
+    module
+}
+
+/// The modules a visit is inside of, outermost first, by type.
+#[derive(Default)]
+struct Containers(Vec<String>);
+
+impl Containers {
+    /// `tensor` as it lies in memory, or, given that, as its module holds it: a
+    /// linear layer's weight here is column-major ([`super::linear_config`]),
+    /// held transposed over its buffer; every other tensor is held as it lies.
+    fn stored<const D: usize>(&self, tensor: Tensor<D>) -> Tensor<D> {
+        if D == 2
+            && self
+                .0
+                .last()
+                .is_some_and(|c| c == "Struct:Linear" || c == "Struct:QLinear")
+        {
+            tensor.swap_dims(0, 1)
+        } else {
+            tensor
+        }
+    }
+}
+
+/// The parameters of a module that [`pack_blocks`] and [`pack_dense`] move, in
+/// the order they visit them: the `u32` ones of one dimension, and, when asked
+/// for, the floating-point ones, which looking at would make if they weren't.
+#[derive(Default)]
+struct Tensors {
+    blocks: Vec<Flat<Int>>,
+    dense: Option<Vec<Flat<Float>>>,
+    inside: Containers,
+}
+
+impl ModuleVisitor for Tensors {
+    fn enter_module(&mut self, _name: &str, container_type: &str) {
+        self.inside.0.push(container_type.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.inside.0.pop();
+    }
+
+    fn visit_int<const D: usize>(&mut self, param: &Param<Tensor<D, Int>>) {
+        let tensor = param.val();
+        if D == 1 && tensor.dtype() == DType::U32 {
+            let len = tensor.dims()[0];
+            self.blocks.push(Flat {
+                id: param.id,
+                tensor: tensor.reshape([len]),
+            });
+        }
+    }
+
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let Some(dense) = &mut self.dense else {
+            return;
+        };
+        let tensor = param.val();
+        // Not a quantized tensor, whose scales lie after its values.
+        if matches!(tensor.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            let len: usize = tensor.dims().iter().product();
+            dense.push(Flat {
+                id: param.id,
+                tensor: self.inside.stored(tensor).reshape([len]),
+            });
+        }
+    }
+}
+
+/// Replaces each parameter named here with its view.
+struct Views {
+    blocks: HashMap<ParamId, Tensor<1, Int>>,
+    dense: HashMap<ParamId, Tensor<1>>,
+    inside: Containers,
+}
+
+impl ModuleMapper for Views {
+    fn enter_module(&mut self, _name: &str, container_type: &str) {
+        self.inside.0.push(container_type.to_string());
+    }
+
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.inside.0.pop();
+    }
+
+    fn map_int<const D: usize>(&mut self, param: Param<Tensor<D, Int>>) -> Param<Tensor<D, Int>> {
+        let Some(view) = self.blocks.remove(&param.id) else {
+            return param;
+        };
+        param.map(|tensor| view.reshape(tensor.dims()))
+    }
+
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        let Some(view) = self.dense.remove(&param.id) else {
+            return param;
+        };
+        let inside = &self.inside;
+        param.map(|tensor| {
+            let stored = inside.stored(tensor).dims();
+            inside.stored(view.reshape(stored))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use burn::nn::{Embedding, EmbeddingConfig, Linear};
+
+    use super::*;
+
+    #[derive(Module, Debug)]
+    struct Packable {
+        blocks: Vec<Param<Tensor<1, Int>>>,
+        layers: Vec<Linear>,
+        table: Embedding,
+        norm: Param<Tensor<1>>,
+    }
+
+    fn u32s(tensor: Tensor<1, Int>) -> Vec<u32> {
+        let data = tensor.into_data().convert::<u32>();
+        data.try_into_vec().unwrap()
+    }
+
+    fn f32s<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+        let data = tensor.into_data().convert::<f32>();
+        data.try_into_vec().unwrap()
+    }
+
+    /// Packed, every tensor holds what it held, and a layer computes what it
+    /// did: blocks and dense weights, one of a length no view can end at
+    /// included, in more than one buffer when they outgrow one.
+    #[test]
+    fn packed_weights_hold_what_they_held() {
+        let device = crate::qwen3::test_device();
+        let lens = [8, 2000, 13, PACK_BYTES / 4 - 512, 4096];
+        let words = |at: usize, len: usize| -> Vec<u32> {
+            (0..len)
+                .map(|i| u32::try_from((at * 7919 + i) % 65_521).unwrap())
+                .collect()
+        };
+        let module = Packable {
+            blocks: lens
+                .iter()
+                .enumerate()
+                .map(|(at, &len)| {
+                    let blocks = TensorData::new(words(at, len), [len]);
+                    let blocks = Tensor::from_data(blocks, (&device, DType::U32));
+                    Param::initialized(ParamId::new(), blocks)
+                })
+                .collect(),
+            layers: [(24, 40), (7, 16), (128, 3)]
+                .into_iter()
+                .map(|(d_in, d_out)| crate::qwen3::linear_config(d_in, d_out).init(&device))
+                .collect(),
+            table: EmbeddingConfig::new(10, 24).init(&device),
+            norm: Param::initialized(ParamId::new(), Tensor::ones([48], &device)),
+        };
+        let table = f32s(module.table.weight.val());
+        let input = |layer: &Linear| {
+            let [d_in, _] = layer.weight.dims();
+            Tensor::<1, Int>::arange(0..i64::try_from(2 * d_in).unwrap(), &device)
+                .float()
+                .reshape([2, d_in])
+        };
+        let outputs = |module: &Packable| -> Vec<Vec<f32>> {
+            let run = |layer: &Linear| f32s(layer.forward(input(layer)));
+            module.layers.iter().map(run).collect()
+        };
+        let weights = |module: &Packable| -> Vec<Vec<f32>> {
+            module.layers.iter().map(|l| f32s(l.weight.val())).collect()
+        };
+        let (before, computed) = (weights(&module), outputs(&module));
+        let packed = pack_dense(pack_blocks(module, &device), &device);
+        for (at, (param, &len)) in packed.blocks.iter().zip(&lens).enumerate() {
+            assert_eq!(u32s(param.val()), words(at, len), "tensor {at}");
+        }
+        assert_eq!(weights(&packed), before);
+        assert_eq!(f32s(packed.table.weight.val()), table);
+        assert_eq!(f32s(packed.norm.val()), vec![1.0; 48]);
+        for (got, want) in outputs(&packed)
+            .iter()
+            .flatten()
+            .zip(computed.iter().flatten())
+        {
+            assert!(
+                (got - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "{got} {want}"
+            );
+        }
     }
 }
