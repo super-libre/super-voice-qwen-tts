@@ -732,10 +732,12 @@ impl GgufCheckpoint {
     }
 
     /// The codec decoder's tensors, for a model on `device`. The decoder computes in f32, and
-    /// that is what its vectors are given in; on a GPU a matrix or a kernel the files hold in
-    /// half precision stays in it, half the memory, and is widened where it is used
-    /// ([`super::kquant::widened`]), to the values it has in the file. A bf16 one goes into f16
-    /// on a device without bf16, where only values under 1e-5 or so lose bits.
+    /// that is what its vectors are given in; on a GPU its matrices and kernels are held in half
+    /// precision and widened where they are used ([`super::kquant::widened`]). Those the files
+    /// hold in it, all but the upsampling kernels, keep their values, but that a bf16 one goes
+    /// into f16 on a device without bf16, where values under 1e-5 or so lose bits. The kernels
+    /// are rounded from f32, 52 MiB less held: the audio is 68 to 73 dB from theirs, where
+    /// holding the others in half precision, their values unchanged, leaves it at 73 to 77.
     pub fn decoder_tensors(self: &Arc<Self>, device: &Device) -> Vec<StoreTensor> {
         let gpu = burn_kquant::available(device);
         self.tensors_in(&self.decoder, &[], |entry, info| {
@@ -745,7 +747,7 @@ impl GgufCheckpoint {
             }
             match info.ggml_type {
                 GgmlType::BF16 if device.supports_dtype(DType::BF16) => DType::BF16,
-                GgmlType::BF16 | GgmlType::F16 if device.supports_dtype(DType::F16) => DType::F16,
+                _ if device.supports_dtype(DType::F16) => DType::F16,
                 _ => DType::F32,
             }
         })
