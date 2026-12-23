@@ -518,8 +518,9 @@ const WARM_UP_CACHE_ENTRIES: u64 = if !BUILDS_KERNELS {
 };
 
 /// Layers of the talker, and of its code predictor, that a kernel build keeps,
-/// see [`QwenTts::build_kernels`]: two, so that what runs between one layer and
-/// the next is there too.
+/// see [`QwenTts::build_kernels`], and the talker's a warm-up runs its larger
+/// caches on: two, so that what runs between one layer and the next is there
+/// too.
 const BUILD_LAYERS: usize = 2;
 
 /// The units of work a warm-up in `phase` is expected to do, which is what
@@ -1640,7 +1641,12 @@ impl QwenTts {
         // a later load would spend its time reading back shapes a request at
         // them reads back on its own.
         if build {
-            if !self.warm_up_lengths(voice, frames) {
+            // The largest cache here is four times what a short request takes,
+            // so these run on two layers, which take a fourteenth of it.
+            let whole = self.talker.shorten_talker(BUILD_LAYERS);
+            let warmed = self.warm_up_lengths(voice, frames);
+            self.talker.restore_talker(whole);
+            if !warmed {
                 return false;
             }
             if let Some(uuid) = cloned

@@ -338,10 +338,22 @@ impl FixedCache {
             capacity >= old,
             "a cache cannot shrink from {old} to {capacity} positions"
         );
-        let (device, dtype) = (self.kv.device(), self.kv.dtype());
-        self.kv = Tensor::zeros([rows, h, capacity, d], (&device, dtype))
-            .slice_assign([0..rows, 0..h, 0..old, 0..d], self.kv.clone());
+        let mut grown = cache_buffer([rows, h, capacity, d], self.kv.dtype(), &self.kv.device());
+        let old_kv = self.kv.clone();
+        grown.inplace(|cache| cache.slice_assign([0..rows, 0..h, 0..old, 0..d], old_kv));
+        self.kv = grown;
     }
+}
+
+/// A cache buffer of `shape`, zeros, in the persistent pool.
+///
+/// The cache is among the largest buffers the model allocates past its weights, 56 MiB at 512
+/// positions and 224 at 2048. In the dynamic pools it would set the size of every page they
+/// carve from then on, those of the prefill's and the steps' temporaries included: a few
+/// megabytes of those would hold a page the cache's size. The persistent pool fits it exactly,
+/// and a cleanup hands it back once nothing holds it.
+fn cache_buffer(shape: [usize; 4], dtype: DType, device: &Device) -> Tensor<4> {
+    device.memory_persistent_allocations((), |()| Tensor::zeros(shape, (device, dtype)))
 }
 
 /// Warns when the cache buffer is shared as it is written: the write then lands in a copy,
@@ -381,9 +393,41 @@ pub(crate) struct Step<'a> {
     pub(crate) length: Option<&'a Tensor<1, Int>>,
 }
 
+/// What the rotary tables of a stack are made from.
+#[derive(Debug, Clone, Copy)]
+struct Rope {
+    /// Whether the stack normalizes its queries and keys, and so takes [`HalfRotary`].
+    half: bool,
+    dim: usize,
+    theta: f64,
+}
+
+impl Rope {
+    /// The tables of the first `positions` positions, in the persistent pool: they live as
+    /// long as the state does, and in the dynamic pools would keep a page from the driver.
+    fn tables(
+        self,
+        positions: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> (Option<RotaryEmbedding>, Option<HalfRotary>) {
+        let Self { half, dim, theta } = self;
+        device.memory_persistent_allocations((), |()| {
+            if half {
+                let half = HalfRotary::new(dim, theta, positions, dtype, device);
+                (None, Some(half))
+            } else {
+                let full = RotaryEmbedding::new(dim, theta, positions, dtype, device);
+                (Some(full), None)
+            }
+        })
+    }
+}
+
 /// Everything a [`Transformer`] needs on top of its parameters to run a generation.
 #[derive(Debug, Clone)]
 pub struct TransformerState {
+    rope: Rope,
     /// The full-width tables of a stack that does not normalize its queries and keys, the
     /// half-width ones of a stack that does.
     rotary_emb: Option<RotaryEmbedding>,
@@ -408,26 +452,20 @@ pub struct TransformerState {
 
 impl TransformerState {
     pub fn new(cfg: &TransformerConfig, dtype: DType, device: &Device) -> Self {
-        let (rotary_emb, half_rotary) = if cfg.qk_norm {
-            let half = HalfRotary::new(
-                cfg.head_dim,
-                cfg.rope_theta,
-                cfg.max_position_embeddings,
-                dtype,
-                device,
-            );
-            (None, Some(half))
-        } else {
-            let full = RotaryEmbedding::new(
-                cfg.head_dim,
-                cfg.rope_theta,
-                cfg.max_position_embeddings,
-                dtype,
-                device,
-            );
-            (Some(full), None)
+        Self::reaching(cfg, cfg.max_position_embeddings, dtype, device)
+    }
+
+    /// [`new`](Self::new), for passes over the first `positions` only: the rotary tables hold
+    /// no more than those.
+    fn reaching(cfg: &TransformerConfig, positions: usize, dtype: DType, device: &Device) -> Self {
+        let rope = Rope {
+            half: cfg.qk_norm,
+            dim: cfg.head_dim,
+            theta: cfg.rope_theta,
         };
+        let (rotary_emb, half_rotary) = rope.tables(positions, dtype, device);
         Self {
+            rope,
             rotary_emb,
             half_rotary,
             caches: vec![KvCache(None); cfg.num_hidden_layers],
@@ -442,13 +480,20 @@ impl TransformerState {
         }
     }
 
-    /// Like [`new`](Self::new), with the positions of a sequence of at most `capacity` tokens
-    /// on the device: a pass of one token then attends through cubek's kernel over a cache,
-    /// and a captured pass of several masks causally with them, see [`Self::for_capture`].
-    pub fn with_positions(mut self, capacity: usize) -> Self {
-        self.positions = Some(Tensor::arange(0..capacity as i64, &self.device));
-        self.lengths = Some(lengths(capacity, &self.device));
-        self
+    /// Like [`new`](Self::new), for sequences of at most `capacity` tokens, with their
+    /// positions on the device: a pass of one token then attends through cubek's kernel over a
+    /// cache, and a captured pass of several masks causally with them, see
+    /// [`Self::for_capture`].
+    pub fn with_positions(
+        cfg: &TransformerConfig,
+        capacity: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Self {
+        let mut state = Self::reaching(cfg, capacity, dtype, device);
+        state.positions = Some(Tensor::arange(0..capacity as i64, device));
+        state.lengths = Some(lengths(capacity, device));
+        state
     }
 
     /// Like [`new`](Self::new), with one cache for one sequence of at most `capacity` positions,
@@ -459,7 +504,7 @@ impl TransformerState {
         dtype: DType,
         device: &Device,
     ) -> Self {
-        let mut state = Self::new(cfg, dtype, device).with_positions(capacity);
+        let mut state = Self::with_positions(cfg, capacity, dtype, device);
         let shape = [
             2 * cfg.num_hidden_layers,
             cfg.num_key_value_heads,
@@ -468,7 +513,7 @@ impl TransformerState {
         ];
         state.caches = Vec::new();
         state.fixed = Some(FixedCache {
-            kv: Tensor::zeros(shape, (device, dtype)),
+            kv: cache_buffer(shape, dtype, device),
         });
         state
     }
@@ -532,6 +577,7 @@ impl TransformerState {
             .grow(capacity);
         self.positions = Some(Tensor::arange(0..capacity as i64, &self.device));
         self.lengths = Some(lengths(capacity, &self.device));
+        (self.rotary_emb, self.half_rotary) = self.rope.tables(capacity, self.dtype, &self.device);
     }
 
     /// The rotation of the `seq_len` positions from `offset`.
@@ -1341,6 +1387,14 @@ impl Transformer {
         }
     }
 
+    /// The first `layers` layers and the final norm, over the same weights.
+    pub fn first_layers(&self, layers: usize) -> Self {
+        Self {
+            layers: self.layers.iter().take(layers).cloned().collect(),
+            ..self.clone()
+        }
+    }
+
     /// Readies the weights for the fused kernels, once they hold the checkpoint's: packs each
     /// layer's query and key norms for its fused query and key projection.
     pub fn pack_norms(&mut self) {
@@ -1567,9 +1621,7 @@ mod tests {
                 .attention_bias(3, 2)
                 .is_none()
         );
-        let state = TransformerState::new(&cfg, DType::F32, &device)
-            .with_positions(8)
-            .for_capture();
+        let state = TransformerState::with_positions(&cfg, 8, DType::F32, &device).for_capture();
         assert!(state.attention_bias(1, 2).is_none());
         let (seq_len, offset) = (3, 2);
         let bias = values(state.attention_bias(seq_len, offset).unwrap());
@@ -1625,9 +1677,8 @@ mod tests {
         let transformer = Transformer::init(&cfg, &device);
         let xs = Tensor::<3>::random([1, 3, cfg.hidden_size], Distribution::Default, &device);
         let mut causal = TransformerState::new(&cfg, DType::F32, &device);
-        let mut captured = TransformerState::new(&cfg, DType::F32, &device)
-            .with_positions(8)
-            .for_capture();
+        let mut captured =
+            TransformerState::with_positions(&cfg, 8, DType::F32, &device).for_capture();
         let expected = values(
             transformer
                 .forward(xs.clone(), 0, &mut causal)
@@ -1832,8 +1883,7 @@ mod tests {
                     }
                     // Two tokens, then one token a pass at known positions, as the code
                     // predictor runs them.
-                    let mut state = TransformerState::new(&cfg, dtype, &device)
-                        .with_positions(16)
+                    let mut state = TransformerState::with_positions(&cfg, 16, dtype, &device)
                         .for_capture()
                         .with_residual_scale(scale);
                     out.push(stack.forward(prompt.clone().narrow(1, 0, 2), 0, &mut state));

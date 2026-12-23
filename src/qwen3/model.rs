@@ -805,6 +805,13 @@ struct TalkerStep {
     repetition_penalty: f32,
 }
 
+/// The layers [`Qwen3Tts::shorten_talker`] took from a talker, all of them.
+pub struct WholeTalker {
+    transformer: Transformer,
+    layers: usize,
+    endless: bool,
+}
+
 pub struct Qwen3Tts {
     model: Model,
     text_table: TextTable,
@@ -1016,12 +1023,12 @@ impl Qwen3Tts {
             // A pass of one token attends through cubek's kernel over a cache, and the first
             // pass, of two, masks causally without an upload, which a capture cannot hold.
             // Two tokens in the first pass, then one per pass.
-            code_predictor_state: TransformerState::new(
+            code_predictor_state: TransformerState::with_positions(
                 &code_predictor.transformer_config(),
+                code_predictor.num_code_groups,
                 dtype,
                 device,
             )
-            .with_positions(code_predictor.num_code_groups)
             .for_capture()
             .with_residual_scale(code_predictor_residual_scale(dtype)),
             frame: Rc::new(RefCell::new(FrameState::new(
@@ -1090,8 +1097,9 @@ impl Qwen3Tts {
         }) {
             return;
         }
-        // The old step replays against the old cache, so it goes before that does.
-        self.talker_step = None;
+        // The old step replays against the old cache, so it goes before that does, and that goes
+        // back to the driver before the new one is made.
+        self.release_talker();
         let capacity = (prefix_len + 256)
             .next_power_of_two()
             .max(config.min_capacity.next_power_of_two());
@@ -1164,6 +1172,11 @@ impl Qwen3Tts {
             drop(pass);
             let capacity = capacity * 2;
             state.borrow_mut().transformer.grow(capacity);
+            // The copy runs before the smaller cache goes back to the driver.
+            if let Err(e) = self.device.sync() {
+                log::warn!("syncing the device after growing the cache failed: {e:?}");
+            }
+            self.device.memory_cleanup();
             let pass = self.talker_pass(&state, config);
             step = TalkerStep {
                 state,
@@ -1748,10 +1761,37 @@ impl Qwen3Tts {
         let _ = hidden.narrow(1, rows - 1, 1).into_data();
     }
 
+    /// Leaves the talker its first `layers` layers, and so caches for no more than those, until
+    /// [`Self::restore_talker`] is given what this returns. A warm-up builds the kernels of a
+    /// size whose whole cache it would rather not hold this way: every layer runs the same
+    /// ones, at the same shapes. What it generates means nothing, so nothing in it ends a
+    /// generation.
+    pub fn shorten_talker(&mut self, layers: usize) -> WholeTalker {
+        self.release_talker();
+        let transformer = &mut self.model.talker.model.transformer;
+        let first = transformer.first_layers(layers);
+        let count = &mut self.config.talker_config.num_hidden_layers;
+        WholeTalker {
+            transformer: std::mem::replace(transformer, first),
+            layers: std::mem::replace(count, layers.min(*count)),
+            endless: std::mem::replace(&mut self.endless, true),
+        }
+    }
+
+    /// Puts back the layers [`Self::shorten_talker`] took, with no step and no cache yet.
+    pub fn restore_talker(&mut self, whole: WholeTalker) {
+        self.release_talker();
+        self.model.talker.model.transformer = whole.transformer;
+        self.config.talker_config.num_hidden_layers = whole.layers;
+        self.endless = whole.endless;
+    }
+
     /// Drops the talker's step and its cache, for the next generation to size them from its
     /// own prompt: a warm-up's [`GenerationConfig::min_capacity`] is not kept for a request.
     pub fn release_talker(&mut self) {
-        self.talker_step = None;
+        if self.talker_step.take().is_some() {
+            self.device.memory_cleanup();
+        }
     }
 
     /// The dtype the talker runs in.
