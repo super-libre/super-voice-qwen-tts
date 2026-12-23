@@ -164,11 +164,12 @@
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
     # From the GGUF files: the talker's Q4_K/Q6_K blocks, the code predictor
-    # and the codec. Measured on an AMD BC-250 (Vulkan), 1.4 GiB idle and a
-    # 1.9 GiB peak while speaking; this adds about 45% for other drivers and
-    # long utterances. Deliberately conservative: the daemon uses this to
-    # decide whether a GPU can hold the model at all.
-    estimated_vram_bytes = 2952790016
+    # and the codec, 0.62 GiB. The process takes the most on a first load, which
+    # compiles and tunes the kernels: 1.35 GiB with CUDA on an RTX 3090,
+    # 1.17 GiB with Vulkan on an AMD BC-250. The larger plus 10%, rounded up to
+    # 0.1 GiB; the daemon uses this to decide whether a GPU can hold the model
+    # at all.
+    estimated_vram_bytes = 1610612736
     # The talker puts the whole text in its prefix and generates until it emits
     # end-of-speech, so a chunk this size is about half a minute of speech —
     # well inside the 164-second cap in src/model.rs.
@@ -360,9 +361,9 @@
     supported_languages = ["de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "zh"]
     supported_devices = ["gpu"]
     # From the GGUF files. The process takes the most on a first load, which
-    # compiles and tunes the kernels: on an RTX 3090, 2.97 GiB with Vulkan and
-    # 2.83 GiB with CUDA. The larger plus 10%, rounded up to 0.1 GiB.
-    estimated_vram_bytes = 3543348019
+    # compiles and tunes the kernels: on an RTX 3090, 2.22 GiB with Vulkan and
+    # 2.01 GiB with CUDA. The larger plus 10%, rounded up to 0.1 GiB.
+    estimated_vram_bytes = 2684354560
     max_input_chars = 500
     output_sample_rate = 24000
     # Both kinds. `described` is what the checkpoint actually is — a voice id
