@@ -46,6 +46,18 @@ fn matvec_rows(xs: Tensor<2>, blocks: &Tensor<1, Int>, n: usize) -> Tensor<2> {
     Tensor::cat(out, 0)
 }
 
+/// `weight` in `dtype`, what the layer computes in, where it is held narrower:
+/// the codec's weights, which its files store in half precision and its decoder
+/// computes with in f32 (see [`super::gguf`]). The values are the same, so it
+/// computes what it would with the weight held in `dtype`.
+pub fn widened<const D: usize>(weight: Tensor<D>, dtype: DType) -> Tensor<D> {
+    if weight.dtype() == dtype {
+        weight
+    } else {
+        weight.cast(dtype)
+    }
+}
+
 /// Where a model built with blocks gets them.
 pub trait BlockSource: Sync {
     /// The repacked blocks of the checkpoint's tensor `name`, a `rows × cols` matrix, as a
@@ -139,11 +151,8 @@ impl QLinear {
     pub fn forward<const D: usize>(&self, xs: Tensor<D>) -> Tensor<D> {
         let Some(blocks) = &self.blocks else {
             let weight = self.weight.as_ref().expect("a dense layer has its weight");
-            return burn::tensor::module::linear(
-                xs,
-                weight.val(),
-                self.bias.as_ref().map(Param::val),
-            );
+            let weight = widened(weight.val(), xs.dtype());
+            return burn::tensor::module::linear(xs, weight, self.bias.as_ref().map(Param::val));
         };
         let dims = xs.dims();
         let rows: usize = dims[..D - 1].iter().product();

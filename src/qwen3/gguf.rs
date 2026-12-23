@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use burn::prelude::Device;
 use burn::tensor::{DType, Shape, TensorData, bf16, f16};
 use burn_kquant::gguf::{Dense, GgmlType, Gguf, RowOrder, TensorInfo, dequantize};
 use burn_store::burn_pack::Error as PackError;
@@ -730,9 +731,24 @@ impl GgufCheckpoint {
         self.tensors(&self.talker, taken, dtype)
     }
 
-    /// The codec decoder's tensors, in f32, the type it loads in.
-    pub fn decoder_tensors(self: &Arc<Self>) -> Vec<StoreTensor> {
-        self.tensors(&self.decoder, &[], DType::F32)
+    /// The codec decoder's tensors, for a model on `device`. The decoder computes in f32, and
+    /// that is what its vectors are given in; on a GPU a matrix or a kernel the files hold in
+    /// half precision stays in it, half the memory, and is widened where it is used
+    /// ([`super::kquant::widened`]), to the values it has in the file. A bf16 one goes into f16
+    /// on a device without bf16, where only values under 1e-5 or so lose bits.
+    pub fn decoder_tensors(self: &Arc<Self>, device: &Device) -> Vec<StoreTensor> {
+        let gpu = burn_kquant::available(device);
+        self.tensors_in(&self.decoder, &[], |entry, info| {
+            let as_stored = matches!(entry.part, Part::Whole | Part::Slice(_) | Part::Unsqueeze);
+            if !gpu || !as_stored || entry.part.shape(&info.shape).len() < 2 {
+                return DType::F32;
+            }
+            match info.ggml_type {
+                GgmlType::BF16 if device.supports_dtype(DType::BF16) => DType::BF16,
+                GgmlType::BF16 | GgmlType::F16 if device.supports_dtype(DType::F16) => DType::F16,
+                _ => DType::F32,
+            }
+        })
     }
 
     /// The codec encoder's tensors, in f32 too: none but a Base checkpoint's.
@@ -750,11 +766,24 @@ impl GgufCheckpoint {
             DType::F16 | DType::BF16 => dtype,
             _ => DType::F32,
         };
+        self.tensors_in(entries, taken, |_, _| dtype)
+    }
+
+    /// The tensors of `entries` but those in `taken`, each dequantized into the type `dtype`
+    /// gives it.
+    fn tensors_in(
+        self: &Arc<Self>,
+        entries: &[Entry],
+        taken: &[String],
+        dtype: impl Fn(&Entry, &TensorInfo) -> DType,
+    ) -> Vec<StoreTensor> {
         entries
             .iter()
             .filter(|entry| !taken.contains(&entry.name))
             .map(|entry| {
-                let shape = entry.part.shape(&self.info(entry).shape);
+                let info = self.info(entry);
+                let dtype = dtype(entry, info);
+                let shape = entry.part.shape(&info.shape);
                 let source = Arc::clone(self);
                 let entry = entry.clone();
                 StoreTensor::from(bridge::deferred(
