@@ -32,6 +32,7 @@ mod server;
 mod transport;
 mod voice_cache;
 mod voices;
+mod vram;
 
 use std::path::PathBuf;
 use std::sync::Arc;

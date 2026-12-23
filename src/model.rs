@@ -836,6 +836,7 @@ impl QwenTts {
             // scope waits for it before it lets a panic through.
             let _finish = Finish(&tracker);
             let mut model = Self::load_weights(backend_dir, model_name, device, phase, &tracker)?;
+            crate::vram::report(&model.device, "weights loaded", false);
             let step = match phase {
                 Phase::InitialSetup => Step::BuildingKernels,
                 Phase::Loading => Step::WarmingUp,
@@ -856,7 +857,9 @@ impl QwenTts {
                 frames.load(Ordering::Relaxed),
                 warm_up_work(phase)
             );
+            crate::vram::report(&model.device, "warm-up done", false);
             model.release_memory();
+            crate::vram::report(&model.device, "after the warm-up's cleanup", false);
             anyhow::Ok((model, warmed))
         })?;
         if warmed {
@@ -1097,6 +1100,7 @@ impl QwenTts {
         );
         let talker = Talker::load_gguf(&checkpoint.config, &source, dtype, &device, &read)
             .map_err(|e| anyhow!("building the talker from {files:?}: {e}"))?;
+        crate::vram::report(&device, "talker loaded", false);
         log::info!(
             "the talker's weights, {:?} for what the files hold dense, loaded in {:.1?}",
             crate::qwen3::precision(&device).map_err(|e| anyhow!(e))?,
@@ -1856,6 +1860,7 @@ impl QwenTts {
             }
             ControlFlow::Continue(())
         })?;
+        crate::vram::report(&self.device, "frames generated", true);
         log::info!(
             "generated {} frames ({:.1}s) from seed {:#x}",
             frames.len(),
@@ -1866,6 +1871,7 @@ impl QwenTts {
             return Ok(Outcome::Stopped);
         }
 
+        crate::vram::report(&self.device, "a generation", true);
         // Whatever is left over from the last full chunk.
         if let Some(pcm) = decoder.flush()
             && !on_audio(&pcm)
