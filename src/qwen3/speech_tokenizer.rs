@@ -23,6 +23,7 @@ use burn::tensor::ops::PadMode;
 use burn_store::{KeyRemapper, ModuleAdapter, ModuleSnapshot, SafetensorsStore};
 
 use crate::qwen3::config::{DecoderConfig, EncoderConfig, SpeechTokenizerConfig};
+use crate::qwen3::kquant::{self, widened};
 use crate::qwen3::transformer::{
     Attention, KvCache, LayerCache, LayerScale, RotarySlice, Step, Transformer, TransformerConfig,
     TransformerState,
@@ -68,6 +69,10 @@ struct CausalConv1d {
     padding: usize,
     #[module(skip)]
     edge_padding: bool,
+    /// Whether it convolves in the type its weights are held in, see
+    /// [`store_in`](Self::store_in), rather than in its input's.
+    #[module(skip)]
+    narrow: bool,
 }
 
 impl CausalConv1d {
@@ -95,6 +100,7 @@ impl CausalConv1d {
             stride: config.stride,
             padding: kernel_size - config.stride,
             edge_padding,
+            narrow: false,
             conv: config.init(device),
         }
     }
@@ -108,13 +114,11 @@ impl CausalConv1d {
             PadMode::Constant(0.)
         };
         let xs = xs.pad([(self.padding, extra)], mode);
-        // The weights say what the convolution runs in, see `store_in`; the rest of the
-        // decoder stays in f32.
         let dtype = self.conv.weight.dtype();
-        if dtype == xs.dtype() {
-            self.conv.forward(xs)
-        } else {
+        if self.narrow && dtype != xs.dtype() {
             self.conv.forward(xs.cast(dtype)).cast(DType::F32)
+        } else {
+            convolve(&self.conv, xs)
         }
     }
 
@@ -126,12 +130,31 @@ impl CausalConv1d {
             .bias
             .take()
             .map(|bias| bias.map(|bias| bias.cast(dtype)));
+        self.narrow = true;
     }
 
     /// Input steps before an output's own that the output depends on: the causal padding.
     fn reach(&self) -> usize {
         self.padding
     }
+}
+
+/// `conv` of `xs` in the type of `xs`, whatever its weight is held in, see
+/// [`widened`].
+fn convolve(conv: &Conv1d, xs: Tensor<3>) -> Tensor<3> {
+    if conv.weight.dtype() == xs.dtype() {
+        return conv.forward(xs);
+    }
+    let mut wide = conv.clone();
+    wide.weight = wide.weight.map(|weight| weight.cast(xs.dtype()));
+    wide.forward(xs)
+}
+
+/// `linear` of `xs` in the type of `xs`, whatever its weight is held in, see
+/// [`widened`].
+fn multiply(linear: &Linear, xs: Tensor<3>) -> Tensor<3> {
+    let weight = widened(linear.weight.val(), xs.dtype());
+    burn::tensor::module::linear(xs, weight, linear.bias.as_ref().map(Param::val))
 }
 
 /// ConvTranspose1d whose trailing `kernel_size - stride` samples are trimmed to keep it causal.
@@ -162,7 +185,13 @@ impl CausalConvTranspose1d {
     }
 
     fn forward(&self, xs: Tensor<3>) -> Tensor<3> {
-        let xs = self.conv.forward(xs);
+        let xs = if self.conv.weight.dtype() == xs.dtype() {
+            self.conv.forward(xs)
+        } else {
+            let mut wide = self.conv.clone();
+            wide.weight = wide.weight.map(|weight| weight.cast(xs.dtype()));
+            wide.forward(xs)
+        };
         let len = xs.dims()[2];
         xs.narrow(2, 0, len - self.right_pad)
     }
@@ -192,8 +221,8 @@ impl ConvNeXtBlock {
         // The pointwise convolutions are linear layers over the channel dimension.
         let hidden = self.dwconv.forward(xs.clone()).swap_dims(1, 2);
         let hidden = self.norm.forward(hidden);
-        let hidden = gelu(self.pwconv1.forward(hidden));
-        let hidden = self.pwconv2.forward(hidden) * self.gamma.val().unsqueeze();
+        let hidden = gelu(multiply(&self.pwconv1, hidden));
+        let hidden = multiply(&self.pwconv2, hidden) * self.gamma.val().unsqueeze();
         xs + hidden.swap_dims(1, 2)
     }
 }
@@ -301,7 +330,7 @@ impl Codebook {
 
     /// Looks up `ids` (N) and returns the codebook entries (N, dim).
     fn decode(&self, ids: Tensor<1, Int>) -> Tensor<2> {
-        let embedding_sum = self.embedding_sum.val().select(0, ids.clone());
+        let embedding_sum = widened(self.embedding_sum.val().select(0, ids.clone()), DType::F32);
         let cluster_usage = self
             .cluster_usage
             .val()
@@ -318,7 +347,7 @@ impl Codebook {
             .val()
             .clamp_min(1e-5)
             .unsqueeze_dim::<2>(1);
-        (self.embedding_sum.val() / cluster_usage)
+        (widened(self.embedding_sum.val(), DType::F32) / cluster_usage)
             .into_data()
             .try_to_vec::<f32>()
             .expect("the codebooks are f32")
@@ -370,7 +399,7 @@ impl ResidualVectorQuantizer {
             });
         }
         let hidden = acc.expect("no quantizer layers").swap_dims(1, 2);
-        self.output_proj.forward(hidden)
+        convolve(&self.output_proj, hidden)
     }
 }
 
@@ -438,8 +467,8 @@ impl PreTransformer {
 
     fn forward(&self, xs: Tensor<3>, state: &mut TransformerState) -> Tensor<3> {
         state.reset();
-        let xs = self.input_proj.forward(xs);
-        self.output_proj.forward(self.model.forward(xs, 0, state))
+        let xs = multiply(&self.input_proj, xs);
+        multiply(&self.output_proj, self.model.forward(xs, 0, state))
     }
 }
 
@@ -1263,7 +1292,7 @@ impl SpeechTokenizer {
     ) -> Result<Self, String> {
         let (model, result) = device.memory_persistent_allocations((), |()| {
             let mut model = SpeechTokenizerModel::init(cfg, device, with_encoder)?;
-            let mut tensors = source.decoder_tensors();
+            let mut tensors = source.decoder_tensors(device);
             if with_encoder {
                 tensors.extend(source.encoder_tensors());
             }
@@ -1274,6 +1303,11 @@ impl SpeechTokenizer {
                 Some(Box::new(crate::qwen3::CheckpointAdapter)),
                 false,
             );
+            let model = if burn_kquant::available(device) {
+                kquant::pack_dense(model, device)
+            } else {
+                model
+            };
             Ok::<_, String>((model, result))
         })?;
         if let Some(error) = source.error() {

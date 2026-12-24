@@ -518,8 +518,9 @@ const WARM_UP_CACHE_ENTRIES: u64 = if !BUILDS_KERNELS {
 };
 
 /// Layers of the talker, and of its code predictor, that a kernel build keeps,
-/// see [`QwenTts::build_kernels`]: two, so that what runs between one layer and
-/// the next is there too.
+/// see [`QwenTts::build_kernels`], and the talker's a warm-up runs its larger
+/// caches on: two, so that what runs between one layer and the next is there
+/// too.
 const BUILD_LAYERS: usize = 2;
 
 /// The units of work a warm-up in `phase` is expected to do, which is what
@@ -640,7 +641,30 @@ fn select_device(requested: Option<&str>) -> (Device, &'static str) {
     );
 }
 
-/// Point `CubeCL`'s kernel cache at the directory the daemon granted.
+/// The most memory one of `CubeCL`'s throughput probes may take. Without a bound
+/// a first load's bandwidth probes allocate two buffers of 1 GiB each on top of
+/// the model.
+const MAX_PROBE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most scratch a tune reads before each timing, to clear the GPU's
+/// last-level cache. No GPU runtime reports that cache's size, so without a
+/// bound the read is 256 MiB, held on top of the model while a first load
+/// tunes. 64 MiB is still more than the last-level cache of most GPUs.
+const MAX_COLD_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most memory an attention candidate may ask for its partial results and
+/// still be raced. An attention split along its keys keeps one for each split,
+/// and a tune holds enough for the largest candidate it races.
+const MAX_WORKSPACE_BYTES: u64 = 80 * 1024 * 1024;
+
+/// The stack a CUDA thread keeps, and the most a raced candidate may spill to
+/// it. The driver reserves the stack for every thread the GPU can hold: its
+/// own default, 1 KiB, takes 123 MiB of an RTX 3090. A kernel that needs more
+/// raises it when it launches, and a memory cleanup lowers it again.
+const MIN_STACK_BYTES: u64 = 32;
+
+/// Point `CubeCL`'s kernel cache at the directory the daemon granted, and bound
+/// the memory its tuning takes.
 ///
 /// `CubeCL` compiles every kernel it meets at runtime — a few hundred of them,
 /// about twenty seconds — and keeps them on disk so only the first run of a
@@ -657,6 +681,35 @@ pub fn configure_kernel_cache(cache_dir: Option<&Path>) {
 
     let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
     config.compilation.cache = true;
+    // What a first load's tuning may hold on top of the model. The
+    // environment's own values, read above, win:
+    // CUBECL_THROUGHPUT_PROBE_MAX_BYTES, CUBECL_AUTOTUNE_COLD_READ_MAX_BYTES,
+    // CUBECL_AUTOTUNE_WORKSPACE_MAX_BYTES, CUBECL_MIN_STACK_BYTES and
+    // CUBECL_MAX_RACED_SPILL_BYTES.
+    config
+        .throughput
+        .max_probe_bytes
+        .get_or_insert(MAX_PROBE_BYTES);
+    config
+        .autotune
+        .max_cold_read_bytes
+        .get_or_insert(MAX_COLD_READ_BYTES);
+    config
+        .autotune
+        .max_workspace_bytes
+        .get_or_insert(MAX_WORKSPACE_BYTES);
+    if cfg!(feature = "cuda") {
+        // One attention candidate spills 6984 bytes a thread: launching it in
+        // a race would take 840 MiB of an RTX 3090.
+        config
+            .compilation
+            .min_stack_bytes
+            .get_or_insert(MIN_STACK_BYTES);
+        config
+            .compilation
+            .max_raced_spill_bytes
+            .get_or_insert(MIN_STACK_BYTES);
+    }
     if let Some(dir) = cache_dir {
         config.environment.path = CacheConfig::Directory(dir.to_path_buf());
         let _ = CACHE_DIR.set(dir.to_path_buf());
@@ -784,6 +837,7 @@ impl QwenTts {
             // scope waits for it before it lets a panic through.
             let _finish = Finish(&tracker);
             let mut model = Self::load_weights(backend_dir, model_name, device, phase, &tracker)?;
+            crate::vram::report(&model.device, "weights loaded", false);
             let step = match phase {
                 Phase::InitialSetup => Step::BuildingKernels,
                 Phase::Loading => Step::WarmingUp,
@@ -804,7 +858,9 @@ impl QwenTts {
                 frames.load(Ordering::Relaxed),
                 warm_up_work(phase)
             );
+            crate::vram::report(&model.device, "warm-up done", false);
             model.release_memory();
+            crate::vram::report(&model.device, "after the warm-up's cleanup", false);
             anyhow::Ok((model, warmed))
         })?;
         if warmed {
@@ -1045,6 +1101,7 @@ impl QwenTts {
         );
         let talker = Talker::load_gguf(&checkpoint.config, &source, dtype, &device, &read)
             .map_err(|e| anyhow!("building the talker from {files:?}: {e}"))?;
+        crate::vram::report(&device, "talker loaded", false);
         log::info!(
             "the talker's weights, {:?} for what the files hold dense, loaded in {:.1?}",
             crate::qwen3::precision(&device).map_err(|e| anyhow!(e))?,
@@ -1584,7 +1641,12 @@ impl QwenTts {
         // a later load would spend its time reading back shapes a request at
         // them reads back on its own.
         if build {
-            if !self.warm_up_lengths(voice, frames) {
+            // The largest cache here is four times what a short request takes,
+            // so these run on two layers, which take a fourteenth of it.
+            let whole = self.talker.shorten_talker(BUILD_LAYERS);
+            let warmed = self.warm_up_lengths(voice, frames);
+            self.talker.restore_talker(whole);
+            if !warmed {
                 return false;
             }
             if let Some(uuid) = cloned
@@ -1804,6 +1866,7 @@ impl QwenTts {
             }
             ControlFlow::Continue(())
         })?;
+        crate::vram::report(&self.device, "frames generated", true);
         log::info!(
             "generated {} frames ({:.1}s) from seed {:#x}",
             frames.len(),
@@ -1814,6 +1877,7 @@ impl QwenTts {
             return Ok(Outcome::Stopped);
         }
 
+        crate::vram::report(&self.device, "a generation", true);
         // Whatever is left over from the last full chunk.
         if let Some(pcm) = decoder.flush()
             && !on_audio(&pcm)
