@@ -81,6 +81,47 @@ frames, out of the 580 the 12 Hz codec states as exact.
   decoder's eight compound. Both left every chunk past the first without most
   of its history. The decode window was 98 frames before it became 175.
 
+## Readings that go wrong
+
+Now and then the talker reads a text as nonsense from its first word on, or
+loses its place on the way and goes on with sounds or laughter until the cap.
+`model::Watch` follows how undecided the talker is about each frame's first
+code: the entropy of its scores, in nats, always at temperature 0.9. Measured
+on 2026-12-26 on the RTX 3090, the words judged with Qwen3-ASR 1.7B: nonsense
+is more than 30% of the letters wrong, sound at most 10%.
+
+- **The start.** Mean over the first 25 frames, `UNSURE_START`. On the 1.7B
+  CustomVoice model, over ten languages, with nothing drawn again:
+
+  | | Readings | Nonsense over 1.35 | Sound over 1.35 |
+  |---|---|---|---|
+  | No instructions, temperature 0.9 | 520 | 15 of 18 | 4.0% |
+  | No instructions, temperature 0.7 | 520 | 5 of 9 | 4.6% |
+  | The default tone, temperature 0.7 | 880 | 9 of 9 | 2.2% |
+
+  It differs by language: the median of sound starts is 0.6 in English and 1.1
+  in Spanish, Portuguese and Russian.
+- **Later on.** Mean over the last 36 frames, `LOST`. It went over 1.5 in 35
+  of these 36 nonsense readings and in 13 of the 1,860 sound ones, and of 400
+  cloned ones in all 14 that found no end and in 1 other.
+- **Where to draw again from.** 21 nonsense readings, each drawn again four
+  times from one of its frames: from the first, 84 of 84 were sound; from the
+  sixth, 27; from the twelfth, 9; from the 25th to the 100th, 1 of 328. That is
+  why the start is checked before anything is sent.
+- **The limit.** 40 frames and 8 a token. Of 14,232 sound readings two took
+  more, and all 114 endless ones did. 500 characters of Chinese, Japanese or
+  Korean, the most a request has, take 70 to 164 seconds, so for them the cap
+  of 164 seconds ends a reading that finds no end, and cuts the last words off
+  a slow one.
+- **With all of it.** 520 short texts in ten languages, in the default tone:
+  the start of 30 was drawn again, which made the first sound 0.18 s later on
+  CUDA for each time, and 1 was nonsense, against 8 with nothing drawn again.
+  200 texts of 301 to 500 characters in cloned voices: 3 lost their place, 2 of
+  them were read to the end, 1 was ended after 12 s. Of 140 readings of texts
+  picked because they had run on before, on CUDA and Vulkan, 31 lost their
+  place and 25 of those were read to the end; the others were ended after 13 to
+  26 s, where the same texts used to run to 164.
+
 ## Memory
 
 - **A request's working memory.** About 0.6 GB for the 0.6B model on the RTX
