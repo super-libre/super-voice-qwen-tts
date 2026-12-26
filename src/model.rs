@@ -106,16 +106,16 @@ const WARM_UP_LENGTHS: [usize; 5] = [60, 150, 260, 370, 480];
 const DEEP_WARM_UP_FRAMES: usize = 375;
 
 /// Prompt lengths, in positions, the warm-up runs the talker's prefix pass at,
-/// beyond the ones the ladder's prompts reach.
+/// beyond the ones the ladder's prompts have.
 ///
 /// A prompt is the text, and around it a description or instructions, a
 /// cloned voice's reference, the chat template: a short sentence in a
-/// speaker's voice is a dozen positions, five hundred characters of English
-/// behind a description about a hundred and sixty, and five hundred of
-/// Chinese, Japanese or Korean, which take three or four tokens for every
-/// five characters, up to about four hundred. The kernels are tuned per power
-/// of two of that length, so these are the powers of two the ladder's English
-/// prompts miss, up to the longest a request within the manifest's
+/// speaker's voice is a dozen positions, or fifty behind [`DEFAULT_TONE`],
+/// five hundred characters of English behind a description about a hundred
+/// and sixty, and five hundred of Chinese, Japanese or Korean, which take
+/// three or four tokens for every five characters, up to about four
+/// hundred. The kernels are tuned per power of two of that length, so these
+/// are the powers of two up to the longest a request within the manifest's
 /// `max_input_chars` of 500 makes behind any of the designs. A prompt past
 /// 512 positions, which only a description or instructions of hundreds of
 /// tokens make, tunes its length on first use.
@@ -125,8 +125,11 @@ const DEEP_WARM_UP_FRAMES: usize = 375;
 /// kernels are the ones a prompt in another row's span runs. Without 16, the
 /// first prompt of about fifty positions behind a design compiled an
 /// attention kernel after the load, three seconds of a short sentence's time
-/// to first audio on CUDA.
-const WARM_UP_PREFIX_ROWS: [usize; 4] = [16, 32, 256, 512];
+/// to first audio on CUDA. The ladder's prompts are in the spans of 64 and
+/// 128, but a prompt of exactly that many positions runs a kernel of its own:
+/// without them, the first sentence that made one took two or three seconds
+/// longer.
+const WARM_UP_PREFIX_ROWS: [usize; 6] = [16, 32, 64, 128, 256, 512];
 
 /// Long texts the warm-up generates a chunk of on a first load, with the
 /// language each is spoken in: plain English of about six hundred
@@ -262,6 +265,23 @@ const STREAM_CHUNK_FRAMES: usize = 25;
 /// arithmetic noise, so every frame past it is paid for and not heard. The
 /// measurement is in `docs/port-notes.md`.
 const STREAM_CONTEXT_FRAMES: usize = 150;
+
+/// How a speaker's voice speaks when a request says nothing about it, on a checkpoint that
+/// follows instructions.
+///
+/// Without a word about the tone the talker picks one at the start of each request and keeps it:
+/// one sentence comes out cheerful and the next one sad. English for a text of any language,
+/// which the checkpoint follows as well as the text's own. A request's own instructions take its
+/// place.
+const DEFAULT_TONE: &str = "Speak in a clear voice at a medium pace, friendly and even, like \
+    telling a colleague something in passing. No strong emotion.";
+
+/// How a request is spoken: as it asks, or else in [`DEFAULT_TONE`] where a checkpoint `follows`
+/// instructions and nothing else sets the tone. A description says how its voice speaks, and a
+/// clone speaks as its recording does.
+fn tone(asked: Option<&str>, follows: bool) -> Option<&str> {
+    asked.or(follows.then_some(DEFAULT_TONE))
+}
 
 /// A seed for one request's sampling, drawn from the process's entropy.
 ///
@@ -1344,6 +1364,8 @@ impl QwenTts {
         };
 
         let instructions = instructions.map(str::trim).filter(|s| !s.is_empty());
+        let follows = self.kind == Kind::CustomVoice && !self.ignores_instructions;
+        let instructions = tone(instructions, follows);
         let instruct = match (description, instructions) {
             // A described voice and delivery guidance are one instruction to
             // the model, so they are joined rather than one being dropped.
@@ -2500,6 +2522,16 @@ mod tests {
         );
     }
 
+    /// A request's own instructions win, and the default reaches only a checkpoint that
+    /// follows instructions.
+    #[test]
+    fn a_requests_own_tone_wins() {
+        assert_eq!(tone(Some("Whisper."), true), Some("Whisper."));
+        assert_eq!(tone(None, true), Some(DEFAULT_TONE));
+        assert_eq!(tone(None, false), None);
+        assert_eq!(tone(Some("Whisper."), false), Some("Whisper."));
+    }
+
     /// Time-to-first-sound is a chunk of audio, so the chunk has to be short
     /// enough that speech starts promptly once generation is under way.
     #[test]
@@ -2887,7 +2919,9 @@ mod tests {
             .expect("the manifest caps its input");
         let description = voices::DESIGNS
             .iter()
-            .map(|&(_, _, d)| tokens(&prompt::instruct_text(d)))
+            .map(|&(_, _, description)| description)
+            .chain([DEFAULT_TONE])
+            .map(|instruct| tokens(&prompt::instruct_text(instruct)))
             .max()
             .expect("designs");
         let scripts = [
@@ -2934,7 +2968,9 @@ mod tests {
             let descriptions = voices::DESIGNS
                 .iter()
                 .map(|&(id, _, description)| (id, tokens(&prompt::instruct_text(description))));
-            for (id, description) in descriptions.chain([("a speaker", 0)]) {
+            let toned = tokens(&prompt::instruct_text(DEFAULT_TONE));
+            let speakers = [("a speaker", 0), ("a speaker in the default tone", toned)];
+            for (id, description) in descriptions.chain(speakers) {
                 let positions = description + tokens(text) + 10;
                 assert_eq!(
                     positions.next_power_of_two(),
