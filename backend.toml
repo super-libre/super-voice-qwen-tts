@@ -57,7 +57,7 @@
     label = "Temperature"
     description = "How freely the model picks each frame of speech. Lower is steadier and more literal, higher is more varied and more willing to pause mid-sentence. It steers delivery and pacing; the codec that turns the chosen frames into sound keeps its own setting either way."
     type = "float"
-    default = 0.9
+    default = 0.7
     min = 0.6
     max = 1.2
     step = 0.1

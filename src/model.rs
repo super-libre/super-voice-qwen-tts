@@ -296,15 +296,15 @@ pub const TEMPERATURE_OPTION: &str = "temperature";
 /// repeating a frame until it hits the generation cap, and over about 1.2 it
 /// wanders off the text.
 ///
-/// The manifest also declares 0.9 as the option's `default`, because a slider
+/// The manifest also declares 0.7 as the option's `default`, because a slider
 /// always rests somewhere and that position has to mean something: an option
-/// with no default would show the user 0.6 while the model spoke at 0.9. It
-/// restates what [`GenerationConfig`] ships, which is a second place for one
-/// number to live — the test below is what keeps them the same number.
+/// with no default would show the user 0.6 while the model spoke at 0.7. It
+/// restates what [`GenerationConfig`] defaults to, which is a second place for
+/// one number to live — the test below is what keeps them the same number.
 pub const TEMPERATURE_RANGE: (f32, f32) = (0.6, 1.2);
 
 /// The temperature an option value asks for, or `None` to leave the
-/// checkpoint's own.
+/// default.
 ///
 /// The daemon holds the slider and refuses to store anything outside
 /// [`TEMPERATURE_RANGE`], so in practice this sees a number in that range or
@@ -391,7 +391,7 @@ pub struct Prepared {
     voice: Conditioning,
     text_chars: u32,
     /// The sampling temperature this request asked for, or `None` to keep the
-    /// checkpoint's. Resolved with the rest of the request rather than read on
+    /// default. Resolved with the rest of the request rather than read on
     /// the model thread, where the headers it came from are already gone.
     temperature: Option<f32>,
 }
@@ -2729,22 +2729,22 @@ mod tests {
         assert!(step > 0.0 && step <= high - low, "unusable step {step}");
     }
 
-    /// The setting a request arrives without is the one the checkpoint ships,
-    /// so the range has to reach it — otherwise the slider cannot express
+    /// The setting a request arrives without is the default, so the range has to
+    /// reach it — otherwise the slider cannot express
     /// "leave it alone" and every position on it is a change.
     #[test]
-    fn the_shipped_temperature_is_inside_the_range() {
-        let shipped = match GenerationConfig::default().sampling {
+    fn the_default_temperature_is_inside_the_range() {
+        let default = match GenerationConfig::default().sampling {
             Sampling::TopKThenTopP { temperature, .. } | Sampling::TopP { temperature, .. } => {
                 temperature
             }
             Sampling::ArgMax => panic!("the checkpoints sample; they do not take the argmax"),
         };
-        assert_eq!(temperature_option(Some("0.9")), Some(shipped));
+        assert_eq!(temperature_option(Some("0.7")), Some(default));
         let (low, high) = TEMPERATURE_RANGE;
-        assert!((low..=high).contains(&shipped), "{shipped} is out of range");
+        assert!((low..=high).contains(&default), "{default} is out of range");
         // And the manifest says so too: the slider rests on its `default`, so
-        // that number and the one the checkpoints ship have to be the same or
+        // that number and the default here have to be the same or
         // the settings sheet shows a temperature the model is not using.
         let manifest = include_str!("../backend.toml");
         let declared: f32 =
@@ -2752,18 +2752,17 @@ mod tests {
                 .expect("a slider declares the value it rests on")
                 .parse()
                 .expect("the default is a number");
-        // Both are meant to be the one number 0.9, so the tolerance is only
+        // Both are meant to be the one number 0.7, so the tolerance is only
         // here to keep the lint quiet about comparing floats at all: what this
         // guards is the two drifting apart, not their last bit.
         assert!(
-            (declared - shipped).abs() < f32::EPSILON,
-            "the manifest's default ({declared}) and the checkpoint's temperature ({shipped}) disagree"
+            (declared - default).abs() < f32::EPSILON,
+            "the manifest's default ({declared}) and this crate's ({default}) disagree"
         );
     }
 
-    /// An unset option leaves the checkpoint's own temperature in place. It is
-    /// the difference between a setting and a default, and the reason the
-    /// manifest declares no `default` of its own.
+    /// An unset option leaves the default temperature in place. It is
+    /// the difference between a setting and a default.
     #[test]
     fn an_unset_temperature_overrides_nothing() {
         assert_eq!(temperature_option(None), None);
@@ -2811,13 +2810,13 @@ mod tests {
     #[test]
     fn a_temperature_moves_the_talker_and_not_the_code_predictor() {
         let default = GenerationConfig::default();
-        let moved = default.sampling.clone().with_temperature(0.7);
+        let moved = default.sampling.clone().with_temperature(1.1);
         assert_eq!(
             moved,
             Sampling::TopKThenTopP {
                 k: 50,
                 p: 1.0,
-                temperature: 0.7
+                temperature: 1.1
             }
         );
         assert_eq!(

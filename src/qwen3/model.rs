@@ -601,10 +601,12 @@ impl Default for GenerationConfig {
     fn default() -> Self {
         Self {
             max_new_tokens: 8192,
+            // The checkpoints' `generation_config.json` says 0.9. At 0.7 the CustomVoice ones
+            // speak nonsense less than half as often, as lively as before.
             sampling: Sampling::TopKThenTopP {
                 k: 50,
                 p: 1.0,
-                temperature: 0.9,
+                temperature: 0.7,
             },
             subtalker_sampling: Sampling::TopKThenTopP {
                 k: 50,
