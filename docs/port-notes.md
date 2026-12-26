@@ -128,6 +128,9 @@ is more than 30% of the letters wrong, sound at most 10%.
   3090. A request grows it back and keeps it for the next, which is why
   `QwenTts::release_memory` runs only once the model has been idle for a
   while.
+- **The manifest's estimates.** `estimated_vram_bytes` is the most the whole
+  process took on the RTX 3090, loading, cloning and speaking, by `nvidia-smi`
+  on 2026-12-25 and 26, plus 10%. Vulkan took more than CUDA for all five.
 
 ## Cloned voices
 
