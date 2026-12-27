@@ -113,6 +113,20 @@ pub const CUSTOM_VOICE_ID: &str = "custom";
 #[cfg(test)]
 pub const DESCRIPTION_OPTION: &str = "voice_design_description";
 
+/// The `[[options]]` name carrying how the 1.7B speakers should sound. Only the tests read it, as
+/// [`DESCRIPTION_OPTION`].
+#[cfg(test)]
+pub const STYLE_OPTION: &str = "speaking_style";
+
+/// The texts the backend's options carry, `None` for one left empty.
+#[derive(Clone, Copy, Default)]
+pub struct Configured<'a> {
+    /// The wording behind [`CUSTOM_VOICE_ID`].
+    pub description: Option<&'a str>,
+    /// How a speaker's voice speaks, on a checkpoint that follows instructions.
+    pub style: Option<&'a str>,
+}
+
 /// The pre-made voices a VoiceDesign checkpoint offers, as `(id, label,
 /// description)`.
 ///
@@ -240,7 +254,8 @@ pub fn design(id: &str) -> Option<&'static str> {
 ///
 /// A blank field is the field left alone, not an instruction to say nothing:
 /// an empty description steers the model nowhere, so it resolves to `None` and
-/// the caller falls back to [`DEFAULT_DESCRIPTION`].
+/// the caller falls back to [`DEFAULT_DESCRIPTION`]. The same goes for
+/// [`Configured::style`], which has a default of its own.
 #[must_use]
 pub fn configured(description: Option<&str>) -> Option<&str> {
     description.map(str::trim).filter(|d| !d.is_empty())

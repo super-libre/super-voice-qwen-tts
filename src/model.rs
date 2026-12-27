@@ -342,7 +342,7 @@ fn frame_limit(tokens: usize, directed: bool) -> usize {
 /// Without a word about the tone the talker picks one at the start of each request and keeps it:
 /// one sentence comes out cheerful and the next one sad. English for a text of any language,
 /// which the checkpoint follows as well as the text's own. A request's own instructions take its
-/// place.
+/// place, or else the `speaking_style` option, whose default is this text.
 const DEFAULT_TONE: &str = "Speak in a clear voice at a medium pace, friendly and even, like \
     telling a colleague something in passing. No strong emotion.";
 
@@ -351,6 +351,19 @@ const DEFAULT_TONE: &str = "Speak in a clear voice at a medium pace, friendly an
 /// clone speaks as its recording does.
 fn tone(asked: Option<&str>, follows: bool) -> Option<&str> {
     asked.or(follows.then_some(DEFAULT_TONE))
+}
+
+/// What a request asks for: its own instructions, or else the `speaking_style` option, which only
+/// a checkpoint that `follows` instructions reads.
+///
+/// The option at its default asks for nothing. The daemon sends that text while the user has set
+/// nothing, and it must not count as a request to speak slowly, see [`frame_limit`].
+fn asked<'a>(
+    instructions: Option<&'a str>,
+    style: Option<&'a str>,
+    follows: bool,
+) -> Option<&'a str> {
+    instructions.or(style.filter(|s| follows && *s != DEFAULT_TONE))
 }
 
 /// Follows a reading and says when to draw it again: when its start is unsure, when the talker
@@ -586,6 +599,12 @@ enum Kind {
 }
 
 impl Kind {
+    /// Whether a request without instructions needs a tone, and gets one: a speaker's voice, on a
+    /// checkpoint that follows instructions.
+    fn takes_a_tone(self, ignores_instructions: bool) -> bool {
+        self == Self::CustomVoice && !ignores_instructions
+    }
+
     fn parse(model_type: &str) -> Result<Self> {
         match model_type {
             "custom_voice" => Ok(Self::CustomVoice),
@@ -1547,8 +1566,9 @@ impl QwenTts {
     /// is a `400` the daemon can report as such rather than an error frame in a
     /// stream that already claimed success.
     ///
-    /// `configured_voice` is the description the backend's own `[[options]]`
-    /// ask for, already resolved by [`voices::configured`]. It is the wording
+    /// `configured` is what the backend's own `[[options]]` say, already
+    /// resolved by [`voices::configured`]: the style the 1.7B speakers speak
+    /// in, see [`asked`], and the description of a voice. That is the wording
     /// behind one voice id — [`voices::CUSTOM_VOICE_ID`] — and reaches nothing
     /// else: a request naming another design gets that design, and one naming
     /// no voice at all gets the default, not this: the daemon sends no voice
@@ -1562,29 +1582,31 @@ impl QwenTts {
         &self,
         text: &str,
         voice: Requested<'_>,
-        configured_voice: Option<&str>,
+        configured: Option<voices::Configured<'_>>,
         language: Option<&str>,
         instructions: Option<&str>,
         temperature: Option<f32>,
     ) -> Result<Prepared, RequestError> {
+        let configured = configured.unwrap_or_default();
         // Not an error: the options are the backend's, not the model's, and a
         // user who configured a voice and then loaded a checkpoint that builds
         // none should keep the checkpoint they picked rather than lose every
         // request to a setting they cannot see from here.
-        if configured_voice.is_some() && self.kind != Kind::VoiceDesign {
+        if configured.description.is_some() && self.kind != Kind::VoiceDesign {
             log::debug!("this checkpoint designs no voice; ignoring the configured description");
         }
         let language = self.resolve_language(language)?;
-        let conditioning = self.resolve_voice(voice, configured_voice)?;
+        let conditioning = self.resolve_voice(voice, configured.description)?;
         let description = match &conditioning {
             Conditioning::Description(d) => Some(d.as_str()),
             _ => None,
         };
 
         let instructions = instructions.map(str::trim).filter(|s| !s.is_empty());
-        let directed = description.is_some() || instructions.is_some();
-        let follows = self.kind == Kind::CustomVoice && !self.ignores_instructions;
-        let instructions = tone(instructions, follows);
+        let follows = self.kind.takes_a_tone(self.ignores_instructions);
+        let asked = asked(instructions, configured.style, follows);
+        let directed = description.is_some() || asked.is_some();
+        let instructions = tone(asked, follows);
         let instruct = match (description, instructions) {
             // A described voice and delivery guidance are one instruction to
             // the model, so they are joined rather than one being dropped.
@@ -3044,6 +3066,52 @@ mod tests {
         assert_eq!(tone(None, true), Some(DEFAULT_TONE));
         assert_eq!(tone(None, false), None);
         assert_eq!(tone(Some("Whisper."), false), Some("Whisper."));
+    }
+
+    /// The request's own instructions, then the option, then the default. The first two are asked
+    /// for, and get the longer frame limit.
+    #[test]
+    fn a_request_comes_before_the_speaking_style() {
+        let (own, style) = (Some("Whisper."), Some("Slowly and warmly."));
+        assert_eq!(asked(own, style, true), own);
+        assert_eq!(asked(None, style, true), style);
+        assert_eq!(asked(own, Some(DEFAULT_TONE), true), own);
+        assert_eq!(asked(own, style, false), own);
+        for unset in [None, Some(DEFAULT_TONE)] {
+            assert_eq!(asked(None, unset, true), None);
+            assert_eq!(tone(asked(None, unset, true), true), Some(DEFAULT_TONE));
+        }
+    }
+
+    /// Only the 1.7B CustomVoice checkpoint reads the option: the 0.6B ones ignore instructions,
+    /// a description says how its voice speaks, and a clone speaks as its recording does.
+    #[test]
+    fn the_other_models_ignore_the_speaking_style() {
+        let style = Some("Slowly and warmly.");
+        let spoken = |kind: Kind, ignores_instructions| {
+            let follows = kind.takes_a_tone(ignores_instructions);
+            tone(asked(None, style, follows), follows)
+        };
+        assert_eq!(spoken(Kind::CustomVoice, false), style);
+        assert_eq!(spoken(Kind::CustomVoice, true), None);
+        for kind in [Kind::VoiceDesign, Kind::Base] {
+            assert_eq!(spoken(kind, false), None);
+            assert_eq!(spoken(kind, true), None);
+        }
+    }
+
+    /// The daemon sends the manifest's default while the user has set nothing, so it has to be
+    /// the text that counts as nothing asked for. No `choices`, which would make it a dropdown.
+    #[test]
+    fn the_default_tone_is_what_the_manifest_declares() {
+        let manifest = include_str!("../backend.toml");
+        let field = |key| crate::manifest_probe::option_field(manifest, voices::STYLE_OPTION, key);
+        assert_eq!(field("default"), Some(DEFAULT_TONE));
+        assert_eq!(field("type"), Some("string"));
+        assert_eq!(
+            crate::manifest_probe::declared_choices(manifest, voices::STYLE_OPTION),
+            None
+        );
     }
 
     /// Time-to-first-sound is a chunk of audio, so the chunk has to be short

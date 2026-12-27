@@ -27,8 +27,8 @@
     # Required to be empty for subprocess backends; the transport has no network.
     allowed_hosts = []
 
-    # The one option this backend declares: the wording behind the VoiceDesign
-    # checkpoint's `custom` voice.
+    # The first option below: the wording behind the VoiceDesign checkpoint's
+    # `custom` voice.
     #
     # Which voice a model speaks in is not an option — it is a voice id, declared
     # per model under `[[models.voices]]` and stored per model by the daemon, which
@@ -51,6 +51,16 @@
     label = "Custom voice description"
     description = "The voice the Voice Design model builds when its voice is set to Custom. Describe it in your own words, e.g. 'A hoarse, weary sailor speaking slowly'; leave it empty to fall back to the default voice. Ignored by the other models, which speak with a preset or a cloned voice."
     type = "string"
+
+# Free text too. The daemon sends the default with every request while the user
+# has set nothing, so it has to be the text of `DEFAULT_TONE` in src/model.rs,
+# which a test checks: that text counts as nothing asked for.
+[[options]]
+    name = "speaking_style"
+    label = "How the voice speaks"
+    description = "The tone of the 1.7B speakers, in your own words, e.g. 'Slowly and warmly, like reading to a child'. Leave it empty for the default. The other models ignore it."
+    type = "string"
+    default = "Speak in a clear voice at a medium pace, friendly and even, like telling a colleague something in passing. No strong emotion."
 
 [[options]]
     name = "temperature"
