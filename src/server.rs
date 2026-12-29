@@ -566,8 +566,8 @@ fn decode_reference(audio: &str) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-/// The headers the daemon injects this backend's one `[[options]]` entry
-/// under, in the order they are read.
+/// The headers the daemon injects the description option under, in the order
+/// they are read.
 ///
 /// `x-voice-option-<name>` is the contract's spelling, with the name
 /// [`voices::DESCRIPTION_OPTION`] declares. `x-tts-option-<name>` is the one
@@ -599,11 +599,23 @@ const DESCRIPTION_HEADERS: [&str; 2] = [
 /// together by the test below.
 const TEMPERATURE_HEADERS: [&str; 2] = ["x-voice-option-temperature", "x-tts-option-temperature"];
 
+/// The headers the daemon injects the speaking style under, as
+/// [`DESCRIPTION_HEADERS`].
+const STYLE_HEADERS: [&str; 2] = [
+    "x-voice-option-speaking_style",
+    "x-tts-option-speaking_style",
+];
+
 /// The value of the first of `names` a request carries as text.
+///
+/// The daemon sends an option as the UTF-8 the user typed, unescaped, so this
+/// does not go through `HeaderValue::to_str`, which refuses all but ASCII.
 fn first_header<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
-    names
-        .iter()
-        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()))
+    names.iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+    })
 }
 
 /// The sampling temperature one request asks for, read off its headers.
@@ -620,6 +632,14 @@ fn configured_temperature(headers: &HeaderMap) -> Option<f32> {
 
 fn configured_voice(headers: &HeaderMap) -> Option<String> {
     let value = first_header(headers, &DESCRIPTION_HEADERS);
+    voices::configured(value).map(str::to_string)
+}
+
+/// How the option says a speaker's voice should sound, read off one request
+/// for the same reason as [`configured_voice`]. It is the default's text while
+/// the user has set nothing: the daemon sends an option's default too.
+fn configured_style(headers: &HeaderMap) -> Option<String> {
+    let value = first_header(headers, &STYLE_HEADERS);
     voices::configured(value).map(str::to_string)
 }
 
@@ -663,7 +683,8 @@ async fn synthesize(
     }
     // Resolved here, where the headers are, rather than on the model thread:
     // the job sent there outlives this request's borrow of them.
-    let configured = configured_voice(&headers);
+    let description = configured_voice(&headers);
+    let style = configured_style(&headers);
     let temperature = configured_temperature(&headers);
 
     // Validate and tokenize before the status line is sent. Once the response
@@ -678,7 +699,10 @@ async fn synthesize(
                 .prepare(
                     &text,
                     voices::parse(req.voice.as_deref()),
-                    configured.as_deref(),
+                    Some(voices::Configured {
+                        description: description.as_deref(),
+                        style: style.as_deref(),
+                    }),
                     req.language.as_deref(),
                     req.instructions.as_deref(),
                     temperature,
@@ -1388,6 +1412,52 @@ mod tests {
                 format!("x-tts-option-{}", crate::model::TEMPERATURE_OPTION),
             ]
         );
+    }
+
+    /// And for the speaking style.
+    #[test]
+    fn the_style_header_is_the_declared_option() {
+        assert_eq!(
+            STYLE_HEADERS,
+            [
+                format!("x-voice-option-{}", voices::STYLE_OPTION),
+                format!("x-tts-option-{}", voices::STYLE_OPTION),
+            ]
+        );
+    }
+
+    /// Read under either name, trimmed, and as nothing at all when it is blank or absent.
+    #[test]
+    fn a_speaking_style_is_read_under_either_name() {
+        let style = |name: &'static str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(HeaderName::from_static(name), value.parse().unwrap());
+            configured_style(&headers)
+        };
+        for name in STYLE_HEADERS {
+            assert_eq!(style(name, " Slowly. ").as_deref(), Some("Slowly."));
+            assert_eq!(style(name, "   "), None);
+            assert_eq!(style(name, ""), None);
+        }
+        assert_eq!(style(DESCRIPTION_HEADERS[0], "A hoarse pirate."), None);
+        assert_eq!(configured_style(&HeaderMap::new()), None);
+    }
+
+    /// The daemon puts an option's text into the header as it is, so one that is not English
+    /// arrives as UTF-8 rather than escaped.
+    #[test]
+    fn an_option_in_any_script_arrives_as_itself() {
+        for text in ["Ruhig und natürlich.", "用温柔的语气慢慢说。"] {
+            let mut headers = HeaderMap::new();
+            for name in [STYLE_HEADERS[0], DESCRIPTION_HEADERS[0]] {
+                headers.insert(
+                    HeaderName::from_static(name),
+                    axum::http::HeaderValue::from_str(text).unwrap(),
+                );
+            }
+            assert_eq!(configured_style(&headers).as_deref(), Some(text));
+            assert_eq!(configured_voice(&headers).as_deref(), Some(text));
+        }
     }
 
     fn with_temperature(value: Option<&str>) -> HeaderMap {

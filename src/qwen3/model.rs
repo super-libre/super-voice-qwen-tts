@@ -17,6 +17,7 @@
 
 use burn::nn::{Embedding, EmbeddingConfig, Linear};
 use burn::prelude::*;
+use burn::tensor::activation::log_softmax;
 use burn::tensor::{DType, Distribution, Graph, IndexingUpdateOp, capture};
 use burn_store::{FloatCastAdapter, KeyRemapper, ModuleAdapter, ModuleSnapshot, SafetensorsStore};
 
@@ -33,7 +34,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,19 +280,23 @@ impl Talker {
         let logits = logits + frame.bias.clone();
         let len = frame.noise.dims()[0];
         let noise = frame.noise.clone().narrow(0, len - vocab, vocab);
+        let undecided = undecided(logits.clone());
         let code = sampling.draw(logits, noise);
         let embed = self
             .model
             .codec_embedding
             .forward(code.clone().reshape([1, 1]));
-        (code, Tensor::cat(vec![hidden, embed], 1))
+        (
+            Tensor::cat(vec![code, undecided], 0),
+            Tensor::cat(vec![hidden, embed], 1),
+        )
     }
 
     /// The talker's decode step: the input `xs` (1, 1, hidden_size) at the position `pos`
     /// holds, over the fixed cache of `state`, then the sampling of the first code of the next
     /// frame, see [`Self::sample_code0`]. Writes nothing, so that it can be captured: returns
-    /// the code, the code predictor's input and the step's keys and values for the host to
-    /// store, see [`Transformer::forward_step`].
+    /// the code with how undecided its draw was, the code predictor's input and the step's keys
+    /// and values for the host to store, see [`Transformer::forward_step`].
     fn step(
         &self,
         xs: Tensor<3>,
@@ -302,9 +306,20 @@ impl Talker {
         (sampling, repetition_penalty): (&Sampling, f32),
     ) -> TalkerOutput {
         let (hidden, kv) = self.model.transformer.forward_step(xs, pos, state);
-        let (code, first) = self.sample_code0(hidden, frame, sampling, repetition_penalty);
-        (code, first, kv)
+        let (drawn, first) = self.sample_code0(hidden, frame, sampling, repetition_penalty);
+        (drawn, first, kv)
     }
+}
+
+/// How undecided a draw from `logits` (vocab,) is, in thousandths of a nat: the entropy of what
+/// they say at [`UNDECIDED_TEMPERATURE`], as a one-element tensor.
+///
+/// Always at that temperature and not at the one the draw is made with, so that the figure means
+/// the same whatever a request asks for. An integer, so that it travels with the codes.
+fn undecided(logits: Tensor<1>) -> Tensor<1, Int> {
+    let log = log_softmax(logits.div_scalar(UNDECIDED_TEMPERATURE), 0);
+    // A masked token adds nothing: its probability is zero, and the logarithm finite.
+    (log.clone().exp() * log).sum().mul_scalar(-1000.).int()
 }
 
 /// The root of the `model.safetensors` file of a Qwen3-TTS checkpoint.
@@ -576,6 +591,23 @@ pub struct Prompt<'a> {
     pub non_streaming_mode: bool,
 }
 
+/// The temperature [`undecided`] looks at the talker's scores with, the one the checkpoints'
+/// `generation_config.json` gives.
+const UNDECIDED_TEMPERATURE: f32 = 0.9;
+
+/// What a generation does after a frame, see [`Qwen3Tts::generate_with_callback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Generates the next frame.
+    Go,
+    /// Ends the generation, this frame included.
+    Stop,
+    /// Keeps only this many of the frames so far, one at least, and goes on after them.
+    Back(usize),
+    /// Puts these frames, one at least, in the place of all there are, and goes on after them.
+    Take(Vec<Vec<u32>>),
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerationConfig {
     /// Maximum number of codec frames to generate, 12.5 of them per second of audio. The
@@ -601,10 +633,12 @@ impl Default for GenerationConfig {
     fn default() -> Self {
         Self {
             max_new_tokens: 8192,
+            // The checkpoints' `generation_config.json` says 0.9. At 0.7 the CustomVoice ones
+            // speak nonsense less than half as often, as lively as before.
             sampling: Sampling::TopKThenTopP {
                 k: 50,
                 p: 1.0,
-                temperature: 0.9,
+                temperature: 0.7,
             },
             subtalker_sampling: Sampling::TopKThenTopP {
                 k: 50,
@@ -651,7 +685,8 @@ fn check_vocab(cfg: &Config) -> Result<(), String> {
 /// [`Qwen3Tts::end_frame`]. The sixteen samplings of a frame all happen on the device this way,
 /// and the host reads the codes once per frame.
 struct FrameState {
-    /// The codes of the frame being generated, one per codebook.
+    /// The codes of the frame being generated, one per codebook, then how undecided the draw of
+    /// the first one was, see [`undecided`]: one tensor, for the host to read at once.
     codes: Tensor<1, Int>,
     /// Uniform noise for the draws of a frame, one vocabulary-sized row per codebook: the rows
     /// of the code predictor first, the talker's last.
@@ -677,7 +712,7 @@ impl FrameState {
         let hidden = tc.hidden_size;
         let f32 = (device, DType::F32);
         Self {
-            codes: Tensor::zeros([n], device),
+            codes: Tensor::zeros([n + 1], device),
             noise: Tensor::zeros([(n - 1) * code_vocab + tc.vocab_size], f32),
             bias: Tensor::zeros([tc.vocab_size], f32),
             generated: Tensor::zeros([tc.vocab_size], f32),
@@ -688,9 +723,10 @@ impl FrameState {
     }
 }
 
-/// What the talker's decode step returns: the first code of the next frame (1), the code
-/// predictor's input for that frame (1, 2, hidden_size), and the step's keys and values
-/// (2 × layers, Hkv, 1, D), see [`Talker::step`].
+/// What the talker's decode step returns: the first code of the next frame and how undecided its
+/// draw was (2), see [`undecided`], the code predictor's input for that frame
+/// (1, 2, hidden_size), and the step's keys and values (2 × layers, Hkv, 1, D), see
+/// [`Talker::step`].
 type TalkerOutput = (Tensor<1, Int>, Tensor<3>, Tensor<4>);
 
 /// What the code predictor returns for a frame: the codes of the codebooks after the first
@@ -1212,7 +1248,9 @@ impl Qwen3Tts {
     /// into what the repetition penalty applies to, the input where the code predictor reads
     /// it. In place, as every write of the frame: a captured pass reads the buffers where they
     /// were when it was recorded.
-    fn start_frame(&self, code: Tensor<1, Int>, first: Tensor<3>, repetition_penalty: f32) {
+    fn start_frame(&self, drawn: Tensor<1, Int>, first: Tensor<3>, repetition_penalty: f32) {
+        let code = drawn.clone().narrow(0, 0, 1);
+        let undecided = drawn.narrow(0, 1, 1);
         let frame = &mut *self.frame.borrow_mut();
         let [_, len, hidden] = first.dims();
         frame
@@ -1225,9 +1263,12 @@ impl Qwen3Tts {
                 generated.select_assign(0, code, one, IndexingUpdateOp::Assign)
             });
         }
-        frame
-            .codes
-            .inplace(|codes| codes.slice_assign([0..1], code));
+        frame.codes.inplace(|codes| {
+            let last = codes.dims()[0] - 1;
+            codes
+                .slice_assign([0..1], code)
+                .slice_assign([last..last + 1], undecided)
+        });
     }
 
     /// Keeps the codes the code predictor returned and the sum of the frame's code
@@ -1650,17 +1691,18 @@ impl Qwen3Tts {
     /// Generates the codec frames for `prompt`, each frame holding `num_code_groups` codes.
     ///
     /// `on_frame` is called with every generated frame as soon as it is available, which is what
-    /// the streaming mode of the example uses to decode the audio while it is generated. It
-    /// returns whether to keep generating: [`ControlFlow::Break`] ends the generation after that
-    /// frame and returns the frames produced so far, which is how a caller streaming to a
-    /// listener who has gone away stops paying for the rest of the utterance. There is no other
-    /// way out of the loop — it runs until the end of speech token or `max_new_tokens`, tens of
-    /// seconds of work for a long text.
+    /// the streaming mode of the example uses to decode the audio while it is generated, and
+    /// with how undecided the talker was about its first code, in nats, see [`undecided`]. It
+    /// says what comes next, see [`Next`]. [`Next::Stop`] is how a caller streaming to a
+    /// listener who has gone away stops paying for the rest of the utterance, [`Next::Back`] and
+    /// [`Next::Take`] how one gets out of a reading that went wrong. There is no other way out
+    /// of the loop — it runs until the end of speech token or `max_new_tokens`, tens of seconds
+    /// of work for a long text.
     pub fn generate_with_callback(
         &mut self,
         prompt: &Prompt,
         config: &GenerationConfig,
-        mut on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
+        mut on_frame: impl FnMut(&[u32], f32) -> Next,
     ) -> Result<Vec<Vec<u32>>, String> {
         let (embeds, trailing, tts_pad) = self.build_prompt(prompt)?;
         let eos = self.config.talker_config.codec_eos_token_id;
@@ -1684,15 +1726,16 @@ impl Qwen3Tts {
                 .forward(embeds, 0, &mut state.transformer)
         };
         self.refresh_noise();
-        let (code, first) = self.model.talker.sample_code0(
+        let (drawn, first) = self.model.talker.sample_code0(
             hidden.narrow(1, prefix_len - 1, 1),
             &self.frame.borrow(),
             &config.sampling,
             config.repetition_penalty,
         );
-        self.start_frame(code, first, config.repetition_penalty);
-        let mut frames = Vec::new();
-        for step in 0..config.max_new_tokens {
+        self.start_frame(drawn, first, config.repetition_penalty);
+        let mut frames: Vec<Vec<u32>> = Vec::new();
+        while frames.len() < config.max_new_tokens {
+            let step = frames.len();
             self.refresh_noise();
             self.predict_codes();
             let more = step + 1 < config.max_new_tokens;
@@ -1703,27 +1746,66 @@ impl Qwen3Tts {
             // ends the speech or the caller stops.
             let read = start_read(self.frame.borrow().codes.clone());
             if more {
-                self.advance_talker(step, prefix_len, (&trailing, &tts_pad), config);
+                let acc = self.frame.borrow().acc.clone();
+                self.advance_talker(acc, step, prefix_len, (&trailing, &tts_pad), config);
             }
-            let frame = finish_read(read);
-            let code0 = frame[0];
-            if code0 == eos {
+            let mut frame = finish_read(read);
+            #[allow(clippy::cast_precision_loss)]
+            let undecided = frame.pop().unwrap_or_default() as f32 / 1000.;
+            if frame[0] == eos {
                 break;
             }
-            let keep_going = on_frame(&frame);
+            let next = on_frame(&frame, undecided);
             frames.push(frame);
-            if keep_going.is_break() || !more {
-                break;
+            match next {
+                Next::Go if more => {}
+                Next::Go | Next::Stop => break,
+                Next::Back(kept) => {
+                    frames.truncate(kept.max(1));
+                    self.resume_after(&frames, prefix_len, (&trailing, &tts_pad), config)?;
+                }
+                Next::Take(taken) => {
+                    // The cache holds what other frames left there, up to the last one.
+                    for (step, frame) in taken.iter().enumerate().take(taken.len() - 1) {
+                        let acc = self.frames_embed(frame)?;
+                        self.advance_talker(acc, step, prefix_len, (&trailing, &tts_pad), config);
+                    }
+                    frames = taken;
+                    self.resume_after(&frames, prefix_len, (&trailing, &tts_pad), config)?;
+                }
             }
         }
         Ok(frames)
     }
 
+    /// Queues the talker's step after the last of `frames` again, as if none had followed it. The
+    /// noise is drawn on from where it is, so what comes next is another reading.
+    ///
+    /// The cache keeps what the frames taken back left in it: a step sees no further than its
+    /// own position, and each position is written again before a step reaches it.
+    fn resume_after(
+        &mut self,
+        frames: &[Vec<u32>],
+        prefix_len: usize,
+        text: (&Tensor<3>, &Tensor<3>),
+        config: &GenerationConfig,
+    ) -> Result<(), String> {
+        let last = frames.last().ok_or("no frame to resume after")?;
+        let generated: Vec<u32> = frames.iter().map(|frame| frame[0]).collect();
+        self.write_generated(&generated);
+        self.write_bias(frames.len() >= MIN_NEW_TOKENS);
+        self.refresh_noise();
+        let acc = self.frames_embed(last)?;
+        self.advance_talker(acc, frames.len() - 1, prefix_len, text, config);
+        Ok(())
+    }
+
     /// Queues the talker's step after frame `step`, which samples the first code of the next
-    /// frame: its input is the sum of the frame embeddings and of the next text token if any,
-    /// of the padding embedding otherwise.
+    /// frame: its input is `acc`, the sum of the frame's embeddings, and the next text token if
+    /// any, the padding embedding otherwise.
     fn advance_talker(
         &mut self,
+        acc: Tensor<3>,
         step: usize,
         prefix_len: usize,
         (trailing, tts_pad): (&Tensor<3>, &Tensor<3>),
@@ -1737,8 +1819,7 @@ impl Qwen3Tts {
         } else {
             tts_pad.clone()
         };
-        let input = self.frame.borrow().acc.clone() + text;
-        self.talker_step(input, prefix_len + step, config);
+        self.talker_step(acc + text, prefix_len + step, config);
     }
 
     /// Runs the talker's prefix pass over `rows` positions of zeros, into a cache sized as a

@@ -28,7 +28,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -42,7 +41,9 @@ use crate::lang;
 use crate::progress::{Finish, Measure, Phase, Report, Step, Tracker};
 use crate::prompt;
 use crate::qwen3::config::{Config, SpeechTokenizerConfig};
-use crate::qwen3::model::{GenerationConfig, IclReference, Prompt, Qwen3Tts as Talker, Voice};
+use crate::qwen3::model::{
+    GenerationConfig, IclReference, Next, Prompt, Qwen3Tts as Talker, Voice,
+};
 use crate::qwen3::speech_tokenizer::SpeechTokenizer;
 use crate::voices::{self, Requested};
 
@@ -106,16 +107,16 @@ const WARM_UP_LENGTHS: [usize; 5] = [60, 150, 260, 370, 480];
 const DEEP_WARM_UP_FRAMES: usize = 375;
 
 /// Prompt lengths, in positions, the warm-up runs the talker's prefix pass at,
-/// beyond the ones the ladder's prompts reach.
+/// beyond the ones the ladder's prompts have.
 ///
 /// A prompt is the text, and around it a description or instructions, a
 /// cloned voice's reference, the chat template: a short sentence in a
-/// speaker's voice is a dozen positions, five hundred characters of English
-/// behind a description about a hundred and sixty, and five hundred of
-/// Chinese, Japanese or Korean, which take three or four tokens for every
-/// five characters, up to about four hundred. The kernels are tuned per power
-/// of two of that length, so these are the powers of two the ladder's English
-/// prompts miss, up to the longest a request within the manifest's
+/// speaker's voice is a dozen positions, or fifty behind [`DEFAULT_TONE`],
+/// five hundred characters of English behind a description about a hundred
+/// and sixty, and five hundred of Chinese, Japanese or Korean, which take
+/// three or four tokens for every five characters, up to about four
+/// hundred. The kernels are tuned per power of two of that length, so these
+/// are the powers of two up to the longest a request within the manifest's
 /// `max_input_chars` of 500 makes behind any of the designs. A prompt past
 /// 512 positions, which only a description or instructions of hundreds of
 /// tokens make, tunes its length on first use.
@@ -125,8 +126,11 @@ const DEEP_WARM_UP_FRAMES: usize = 375;
 /// kernels are the ones a prompt in another row's span runs. Without 16, the
 /// first prompt of about fifty positions behind a design compiled an
 /// attention kernel after the load, three seconds of a short sentence's time
-/// to first audio on CUDA.
-const WARM_UP_PREFIX_ROWS: [usize; 4] = [16, 32, 256, 512];
+/// to first audio on CUDA. The ladder's prompts are in the spans of 64 and
+/// 128, but a prompt of exactly that many positions runs a kernel of its own:
+/// without them, the first sentence that made one took two or three seconds
+/// longer.
+const WARM_UP_PREFIX_ROWS: [usize; 6] = [16, 32, 64, 128, 256, 512];
 
 /// Long texts the warm-up generates a chunk of on a first load, with the
 /// language each is spoken in: plain English of about six hundred
@@ -263,6 +267,251 @@ const STREAM_CHUNK_FRAMES: usize = 25;
 /// measurement is in `docs/port-notes.md`.
 const STREAM_CONTEXT_FRAMES: usize = 150;
 
+/// How far ahead of the listener a stream sends, in seconds of speech.
+///
+/// A GPU makes speech several times faster than it is heard, and sound that has been sent cannot
+/// be taken back. So what a listener is not about to need waits here as frames until its turn or
+/// the end of the speech, whichever comes first: when a reading then goes wrong, what waits can
+/// be drawn again, see [`Watch`]. The daemon plays from what it was sent, so this is also the
+/// pause in generating that a listener would not notice.
+const SEND_AHEAD_SECONDS: f64 = 5.0;
+
+/// How undecided the talker may be over the first [`STREAM_CHUNK_FRAMES`] frames, on average and
+/// in nats, before they are drawn again.
+///
+/// A reading that is nonsense from its first word on starts this way: the talker spreads its
+/// bets where in a sound one it knows what comes. It has to be caught here, before any of it is
+/// sent: drawn again from its start such a reading comes out sound, from two seconds in it stays
+/// nonsense. A listener hears nothing of it but a later start, by the quarter of a second those
+/// frames take. The counts behind this and the figures below are in `docs/port-notes.md`.
+const UNSURE_START: f32 = 1.35;
+
+/// How often an unsure start is drawn again. When none is sure, the surest of them is taken.
+const OTHER_STARTS: usize = 3;
+
+/// How undecided the talker is over [`LOST_FRAMES`] frames when it has lost its place in the
+/// text, on average and in nats.
+///
+/// From there it goes on with sounds or laughter and seldom finds an end. It shows in nothing
+/// else: the end-of-speech token stays as unlikely as in any other reading.
+const LOST: f32 = 1.5;
+
+/// The frames [`LOST`] is taken over, three seconds of speech.
+const LOST_FRAMES: usize = 36;
+
+/// How far before the frames that gave it away a lost reading is drawn again, the first time;
+/// twice as far each time after.
+///
+/// The talker is off the text before it is undecided about it. Drawn again from within a second
+/// or two of there it stays lost, and from much earlier a long text is spoken anew for nothing.
+const BACK_FRAMES: usize = 100;
+
+/// How often a reading that loses its place, or finds no end, is drawn again from what the
+/// listener has not been sent yet. After that it goes on as it is, up to its limit.
+const SECOND_TRIES: usize = 6;
+
+/// The frames a reading may take before it counts as one that finds no end: these per token of
+/// its text, and [`LIMIT_FRAMES`] on top.
+///
+/// What [`LOST`] misses is stopped here rather than at [`MAX_NEW_TOKENS`], after 164 seconds.
+/// Speech takes about four frames a token: of 14,232 sound readings two took more than this,
+/// and all 114 endless ones did.
+const LIMIT_FRAMES_PER_TOKEN: usize = 8;
+
+/// [`LIMIT_FRAMES_PER_TOKEN`] for a request that says how to speak, which may ask for slow
+/// speech and long pauses.
+const LIMIT_FRAMES_PER_TOKEN_DIRECTED: usize = 12;
+
+/// The frames every text gets on top of [`LIMIT_FRAMES_PER_TOKEN`], for the pauses around and
+/// inside a short one.
+const LIMIT_FRAMES: usize = 40;
+
+/// The frames a text of `tokens` tokens may take, see [`LIMIT_FRAMES_PER_TOKEN`].
+fn frame_limit(tokens: usize, directed: bool) -> usize {
+    let per_token = if directed {
+        LIMIT_FRAMES_PER_TOKEN_DIRECTED
+    } else {
+        LIMIT_FRAMES_PER_TOKEN
+    };
+    LIMIT_FRAMES + per_token * tokens
+}
+
+/// How a speaker's voice speaks when a request says nothing about it, on a checkpoint that
+/// follows instructions.
+///
+/// Without a word about the tone the talker picks one at the start of each request and keeps it:
+/// one sentence comes out cheerful and the next one sad. English for a text of any language,
+/// which the checkpoint follows as well as the text's own. A request's own instructions take its
+/// place, or else the `speaking_style` option, whose default is this text.
+const DEFAULT_TONE: &str = "Speak in a clear voice at a medium pace, friendly and even, like \
+    telling a colleague something in passing. No strong emotion.";
+
+/// How a request is spoken: as it asks, or else in [`DEFAULT_TONE`] where a checkpoint `follows`
+/// instructions and nothing else sets the tone. A description says how its voice speaks, and a
+/// clone speaks as its recording does.
+fn tone(asked: Option<&str>, follows: bool) -> Option<&str> {
+    asked.or(follows.then_some(DEFAULT_TONE))
+}
+
+/// What a request asks for: its own instructions, or else the `speaking_style` option, which only
+/// a checkpoint that `follows` instructions reads.
+///
+/// The option at its default asks for nothing. The daemon sends that text while the user has set
+/// nothing, and it must not count as a request to speak slowly, see [`frame_limit`].
+fn asked<'a>(
+    instructions: Option<&'a str>,
+    style: Option<&'a str>,
+    follows: bool,
+) -> Option<&'a str> {
+    instructions.or(style.filter(|s| follows && *s != DEFAULT_TONE))
+}
+
+/// Follows a reading and says when to draw it again: when its start is unsure, when the talker
+/// has lost its place, and when it finds no end.
+struct Watch {
+    /// How undecided the talker was at each frame.
+    undecided: Vec<f32>,
+    /// The frames drawn again last start here.
+    drawn_from: usize,
+    /// See [`frame_limit`]; `None` for a warm-up, which nobody listens to.
+    limit: Option<usize>,
+    tries: usize,
+    /// The frame from which on the talker is [`LOST`] in this draw, if it is.
+    lost_from: Option<usize>,
+    /// The most undecided [`LOST_FRAMES`] so far, for the log.
+    most: f32,
+    /// The unsure starts so far: how undecided at each frame, and the frames' codes.
+    starts: Vec<(Vec<f32>, Vec<u32>)>,
+}
+
+/// What [`Watch`] makes of a reading so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Course {
+    Fine,
+    /// The talker doesn't know how to begin.
+    Unsure,
+    /// It has lost its place in the text.
+    Lost,
+    /// The reading reached its limit without an end.
+    Endless,
+}
+
+/// What follows an unsure start, see [`Watch::other_start`].
+#[derive(Debug, PartialEq, Eq)]
+enum OtherStart {
+    Draw,
+    Keep,
+    Take(Vec<u32>),
+}
+
+impl Watch {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            undecided: Vec::new(),
+            drawn_from: 0,
+            limit,
+            tries: SECOND_TRIES,
+            lost_from: None,
+            most: 0.,
+            starts: Vec::new(),
+        }
+    }
+
+    /// Takes how undecided the talker was at the next frame.
+    fn after_frame(&mut self, undecided: f32) -> Course {
+        self.undecided.push(undecided);
+        let frames = self.undecided.len();
+        let Some(limit) = self.limit else {
+            return Course::Fine;
+        };
+        if frames >= limit {
+            return Course::Endless;
+        }
+        if frames == STREAM_CHUNK_FRAMES && self.start() > UNSURE_START {
+            return Course::Unsure;
+        }
+        let new = &self.undecided[self.drawn_from..];
+        // Only over frames of the same draw: what was undecided before is not taken back.
+        let lost = new.len() >= LOST_FRAMES && {
+            let last = mean(&new[new.len() - LOST_FRAMES..]);
+            self.most = self.most.max(last);
+            last > LOST
+        };
+        if lost {
+            self.lost_from.get_or_insert(frames - LOST_FRAMES);
+            Course::Lost
+        } else {
+            Course::Fine
+        }
+    }
+
+    /// How undecided the talker was over the first frames.
+    fn start(&self) -> f32 {
+        mean(&self.undecided[..self.undecided.len().min(STREAM_CHUNK_FRAMES)])
+    }
+
+    /// What follows an unsure start, whose frames are `codes`: another one, or the surest there
+    /// was, its codes returned unless they are the last ones.
+    fn other_start(&mut self, codes: &[u32]) -> OtherStart {
+        let start = (std::mem::take(&mut self.undecided), codes.to_vec());
+        self.starts.push(start);
+        if self.starts.len() <= OTHER_STARTS {
+            // The first frame is the same in every reading, and nobody is undecided about it.
+            self.undecided = self.starts[0].0[..1].to_vec();
+            self.drawn_from = 1;
+            return OtherStart::Draw;
+        }
+        let last = self.starts.len() - 1;
+        let surest = (0..=last)
+            .min_by(|&a, &b| mean(&self.starts[a].0).total_cmp(&mean(&self.starts[b].0)))
+            .unwrap_or(last);
+        self.undecided.clone_from(&self.starts[surest].0);
+        self.drawn_from = self.undecided.len();
+        if surest == last {
+            OtherStart::Keep
+        } else {
+            OtherStart::Take(std::mem::take(&mut self.starts[surest].1))
+        }
+    }
+
+    /// The frames to go back to, `sent` of them with the listener: `None` when no try is left, or
+    /// when as much is out as the text takes, which leaves nothing to gain.
+    fn go_back(&mut self, sent: usize) -> Option<usize> {
+        // The first frame is the same in every reading.
+        let sent = sent.max(1);
+        if self.tries == 0 || self.limit.is_none_or(|limit| sent > limit / 2) {
+            return None;
+        }
+        let back = BACK_FRAMES << (SECOND_TRIES - self.tries);
+        let kept = self.lost_from.map_or(sent, |lost| {
+            // Where it was lost is known, so what is sound before that is kept.
+            lost.saturating_sub(back).max(sent)
+        });
+        self.tries -= 1;
+        self.lost_from = None;
+        self.undecided.truncate(kept);
+        self.drawn_from = kept;
+        Some(kept)
+    }
+
+    /// The frames worth hearing of a reading that found no end: those before the talker was
+    /// lost, and of one past its limit no more than its text takes, about half of that.
+    fn sound(&self) -> usize {
+        let frames = self.undecided.len();
+        let spoken = match self.limit {
+            Some(limit) if frames >= limit => limit / 2,
+            _ => frames,
+        };
+        self.lost_from.map_or(spoken, |lost| lost.min(spoken))
+    }
+}
+
+/// The mean of `values`, zero for none.
+#[allow(clippy::cast_precision_loss)]
+fn mean(values: &[f32]) -> f32 {
+    values.iter().sum::<f32>() / values.len().max(1) as f32
+}
+
 /// A seed for one request's sampling, drawn from the process's entropy.
 ///
 /// The vendored [`GenerationConfig`] defaults to one fixed seed, which is what
@@ -296,15 +545,15 @@ pub const TEMPERATURE_OPTION: &str = "temperature";
 /// repeating a frame until it hits the generation cap, and over about 1.2 it
 /// wanders off the text.
 ///
-/// The manifest also declares 0.9 as the option's `default`, because a slider
+/// The manifest also declares 0.7 as the option's `default`, because a slider
 /// always rests somewhere and that position has to mean something: an option
-/// with no default would show the user 0.6 while the model spoke at 0.9. It
-/// restates what [`GenerationConfig`] ships, which is a second place for one
-/// number to live — the test below is what keeps them the same number.
+/// with no default would show the user 0.6 while the model spoke at 0.7. It
+/// restates what [`GenerationConfig`] defaults to, which is a second place for
+/// one number to live — the test below is what keeps them the same number.
 pub const TEMPERATURE_RANGE: (f32, f32) = (0.6, 1.2);
 
 /// The temperature an option value asks for, or `None` to leave the
-/// checkpoint's own.
+/// default.
 ///
 /// The daemon holds the slider and refuses to store anything outside
 /// [`TEMPERATURE_RANGE`], so in practice this sees a number in that range or
@@ -350,6 +599,12 @@ enum Kind {
 }
 
 impl Kind {
+    /// Whether a request without instructions needs a tone, and gets one: a speaker's voice, on a
+    /// checkpoint that follows instructions.
+    fn takes_a_tone(self, ignores_instructions: bool) -> bool {
+        self == Self::CustomVoice && !ignores_instructions
+    }
+
     fn parse(model_type: &str) -> Result<Self> {
         match model_type {
             "custom_voice" => Ok(Self::CustomVoice),
@@ -390,8 +645,10 @@ pub struct Prepared {
     language: String,
     voice: Conditioning,
     text_chars: u32,
+    /// The frames the reading may take, see [`frame_limit`].
+    max_frames: usize,
     /// The sampling temperature this request asked for, or `None` to keep the
-    /// checkpoint's. Resolved with the rest of the request rather than read on
+    /// default. Resolved with the rest of the request rather than read on
     /// the model thread, where the headers it came from are already gone.
     temperature: Option<f32>,
 }
@@ -431,7 +688,7 @@ impl std::fmt::Display for RequestError {
 /// How a synthesis ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The talker emitted end-of-speech, or hit [`MAX_NEW_TOKENS`].
+    /// The talker emitted end-of-speech, or found none and was ended, see [`frame_limit`].
     Finished,
     /// The caller asked to stop — a cancel, or the daemon hanging up.
     Stopped,
@@ -1309,8 +1566,9 @@ impl QwenTts {
     /// is a `400` the daemon can report as such rather than an error frame in a
     /// stream that already claimed success.
     ///
-    /// `configured_voice` is the description the backend's own `[[options]]`
-    /// ask for, already resolved by [`voices::configured`]. It is the wording
+    /// `configured` is what the backend's own `[[options]]` say, already
+    /// resolved by [`voices::configured`]: the style the 1.7B speakers speak
+    /// in, see [`asked`], and the description of a voice. That is the wording
     /// behind one voice id — [`voices::CUSTOM_VOICE_ID`] — and reaches nothing
     /// else: a request naming another design gets that design, and one naming
     /// no voice at all gets the default, not this: the daemon sends no voice
@@ -1324,26 +1582,31 @@ impl QwenTts {
         &self,
         text: &str,
         voice: Requested<'_>,
-        configured_voice: Option<&str>,
+        configured: Option<voices::Configured<'_>>,
         language: Option<&str>,
         instructions: Option<&str>,
         temperature: Option<f32>,
     ) -> Result<Prepared, RequestError> {
+        let configured = configured.unwrap_or_default();
         // Not an error: the options are the backend's, not the model's, and a
         // user who configured a voice and then loaded a checkpoint that builds
         // none should keep the checkpoint they picked rather than lose every
         // request to a setting they cannot see from here.
-        if configured_voice.is_some() && self.kind != Kind::VoiceDesign {
+        if configured.description.is_some() && self.kind != Kind::VoiceDesign {
             log::debug!("this checkpoint designs no voice; ignoring the configured description");
         }
         let language = self.resolve_language(language)?;
-        let conditioning = self.resolve_voice(voice, configured_voice)?;
+        let conditioning = self.resolve_voice(voice, configured.description)?;
         let description = match &conditioning {
             Conditioning::Description(d) => Some(d.as_str()),
             _ => None,
         };
 
         let instructions = instructions.map(str::trim).filter(|s| !s.is_empty());
+        let follows = self.kind.takes_a_tone(self.ignores_instructions);
+        let asked = asked(instructions, configured.style, follows);
+        let directed = description.is_some() || asked.is_some();
+        let instructions = tone(asked, follows);
         let instruct = match (description, instructions) {
             // A described voice and delivery guidance are one instruction to
             // the model, so they are joined rather than one being dropped.
@@ -1362,6 +1625,7 @@ impl QwenTts {
                 .map_err(|e| RequestError::Tokenize(format!("tokenizing the request: {e}")))
         };
         let input_ids = encode(&prompt::input_text(text))?;
+        let max_frames = frame_limit(encode(text)?.len(), directed);
         let instruct_ids = match &instruct {
             Some(i) => Some(encode(&prompt::instruct_text(i))?),
             None => None,
@@ -1373,6 +1637,7 @@ impl QwenTts {
             language,
             voice: conditioning,
             text_chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+            max_frames,
             temperature,
         })
     }
@@ -1585,7 +1850,8 @@ impl QwenTts {
         should_continue: impl FnMut() -> bool,
         on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
-        self.generate(prepared, MAX_NEW_TOKENS, 0, should_continue, on_audio)
+        let limit = Some(prepared.max_frames);
+        self.generate(prepared, limit, 0, should_continue, on_audio)
     }
 
     /// Compile and tune the kernels, so the first request does not.
@@ -1678,7 +1944,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= STREAM_CHUNK_FRAMES
             };
-            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
+            if let Err(e) = self.generate(&prepared, None, 0, keep_going, |_| true) {
                 log::warn!("the warm-up failed after {:.1?}: {e:#}", start.elapsed());
                 return false;
             }
@@ -1729,7 +1995,7 @@ impl QwenTts {
             frames.fetch_add(1, Ordering::Relaxed);
             generated <= DEEP_WARM_UP_FRAMES
         };
-        let outcome = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true);
+        let outcome = self.generate(&prepared, None, 0, keep_going, |_| true);
         match outcome {
             // The frame count says which of the two ended it, and a count well
             // under the cap means this pass warmed nothing it was meant to.
@@ -1777,7 +2043,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= STREAM_CHUNK_FRAMES
             };
-            let outcome = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true);
+            let outcome = self.generate(&prepared, None, 0, keep_going, |_| true);
             if let Err(e) = outcome {
                 log::warn!("the warm-up failed on a long text: {e:#}");
                 self.talker.release_talker();
@@ -1802,7 +2068,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= CAPACITY_WARM_UP_FRAMES
             };
-            let outcome = self.generate(&prepared, MAX_NEW_TOKENS, capacity, keep_going, |_| true);
+            let outcome = self.generate(&prepared, None, capacity, keep_going, |_| true);
             if let Err(e) = outcome {
                 log::warn!("the warm-up failed at a cache of {capacity}: {e:#}");
                 self.talker.release_talker();
@@ -1874,7 +2140,7 @@ impl QwenTts {
                 frames.fetch_add(1, Ordering::Relaxed);
                 generated <= CAPACITY_WARM_UP_FRAMES
             };
-            if let Err(e) = self.generate(&prepared, MAX_NEW_TOKENS, 0, keep_going, |_| true) {
+            if let Err(e) = self.generate(&prepared, None, 0, keep_going, |_| true) {
                 log::warn!("the warm-up failed cloning from {seconds}s: {e:#}");
                 warmed = false;
                 break;
@@ -1895,18 +2161,22 @@ impl QwenTts {
     }
 
     /// The generation both [`Self::synthesize`] and [`Self::warm_up`] run, with
-    /// the frame cap and the least cache size, see
-    /// [`GenerationConfig::min_capacity`], as the only differences between them.
+    /// two differences between them: the frames the reading may take, see
+    /// [`frame_limit`], and the least cache size, see
+    /// [`GenerationConfig::min_capacity`].
+    ///
+    /// `None` frames is a warm-up's, which nobody listens to and whose talker
+    /// may be all zeros or two layers deep: what it generates is not watched.
     fn generate(
         &mut self,
         prepared: &Prepared,
-        max_new_tokens: usize,
+        limit: Option<usize>,
         min_capacity: usize,
         mut should_continue: impl FnMut() -> bool,
         mut on_audio: impl FnMut(&[f32]) -> bool,
     ) -> Result<Outcome> {
         let mut generation = GenerationConfig {
-            max_new_tokens,
+            max_new_tokens: MAX_NEW_TOKENS,
             seed: fresh_seed(),
             min_capacity,
             ..Default::default()
@@ -1921,6 +2191,7 @@ impl QwenTts {
         }
 
         let frames_per_second = self.frames_per_second;
+        let sample_rate = self.sample_rate() as usize;
         // Split borrows: generation holds `&mut self.talker` while the decoder
         // holds `&mut self.speech_tokenizer` and the prompt borrows the voice
         // out of `self.voices`.
@@ -1933,36 +2204,79 @@ impl QwenTts {
         let mut decoder = ChunkDecoder::new(speech_tokenizer);
 
         let mut stopped = false;
-        let frames = Self::generate_frames(talker, registry, prepared, &generation, |frame| {
-            if !should_continue() {
-                stopped = true;
-                return ControlFlow::Break(());
-            }
-            if let Some(pcm) = decoder.push(frame)
-                && !on_audio(&pcm)
-            {
-                stopped = true;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        })?;
+        let mut watch = Watch::new(limit);
+        let mut unfinished = false;
+        let mut first_sent: Option<std::time::Instant> = None;
+        let frames = Self::generate_frames(
+            talker,
+            registry,
+            prepared,
+            &generation,
+            |frame, undecided| {
+                if !should_continue() {
+                    stopped = true;
+                    return Next::Stop;
+                }
+                decoder.push(frame);
+                let next = decoder.steer(&mut watch, undecided);
+                if next != Next::Go {
+                    unfinished = next == Next::Stop;
+                    return next;
+                }
+                while decoder.pending() >= STREAM_CHUNK_FRAMES
+                    && is_due(
+                        seconds_of(decoder.written, frames_per_second),
+                        first_sent.map(|at| at.elapsed()),
+                    )
+                    && let Some(pcm) = decoder.chunk()
+                {
+                    first_sent.get_or_insert_with(std::time::Instant::now);
+                    if !on_audio(&pcm) {
+                        stopped = true;
+                        return Next::Stop;
+                    }
+                }
+                Next::Go
+            },
+        )?;
         crate::vram::report(&self.device, "frames generated", true);
         log::info!(
-            "generated {} frames ({:.1}s) from seed {:#x}",
+            "generated {} frames ({:.1}s) from seed {:#x}, undecided by {:.2} at the start and \
+             {:.2} at most, {} unsure starts, drawn again {} times",
             frames.len(),
             seconds_of(frames.len(), frames_per_second),
-            generation.seed
+            generation.seed,
+            watch.start(),
+            watch.most,
+            watch.starts.len(),
+            SECOND_TRIES - watch.tries
         );
         if stopped {
             return Ok(Outcome::Stopped);
         }
 
         crate::vram::report(&self.device, "a generation", true);
-        // Whatever is left over from the last full chunk.
-        if let Some(pcm) = decoder.flush()
-            && !on_audio(&pcm)
-        {
-            return Ok(Outcome::Stopped);
+        let unfinished = unfinished || frames.len() >= MAX_NEW_TOKENS;
+        if unfinished {
+            // What waits and is worth hearing is still spoken, and a chunk of the rest at the
+            // most, for the speech to end in a pause and not where it was cut.
+            let kept = watch.sound().max(decoder.written + STREAM_CHUNK_FRAMES);
+            decoder.go_back(kept);
+            log::warn!(
+                "no end of speech after {} frames, sound up to {}; the speech ends after {:.1}s",
+                frames.len(),
+                watch.sound(),
+                seconds_of(decoder.frames(), frames_per_second)
+            );
+        }
+        // What waited for its turn, and whatever is left over from the last full chunk.
+        while let Some(mut pcm) = decoder.chunk() {
+            if unfinished && decoder.pending() == 0 {
+                pcm = end_at_a_pause(&pcm, sample_rate);
+            }
+            if !should_continue() || !on_audio(&pcm) {
+                return Ok(Outcome::Stopped);
+            }
         }
         Ok(Outcome::Finished)
     }
@@ -1974,7 +2288,7 @@ impl QwenTts {
         registry: &HashMap<String, RegisteredVoice>,
         prepared: &Prepared,
         generation: &GenerationConfig,
-        on_frame: impl FnMut(&[u32]) -> ControlFlow<()>,
+        on_frame: impl FnMut(&[u32], f32) -> Next,
     ) -> Result<Vec<Vec<u32>>> {
         let prompt = Self::talker_prompt(registry, prepared)?;
         talker
@@ -2078,30 +2392,74 @@ impl<'a> ChunkDecoder<'a> {
         }
     }
 
-    /// Take one generated frame, decoding a chunk once enough have arrived.
-    fn push(&mut self, frame: &[u32]) -> Option<Vec<f32>> {
+    /// Take one generated frame.
+    fn push(&mut self, frame: &[u32]) {
         if self.num_code_groups == 0 {
             self.num_code_groups = frame.len();
         }
         self.codes.extend_from_slice(frame);
-        let pending = self.codes.len() / self.num_code_groups - self.written;
-        if pending >= STREAM_CHUNK_FRAMES {
-            self.decode_pending()
+    }
+
+    /// Frames taken so far, those already decoded included.
+    fn frames(&self) -> usize {
+        self.codes
+            .len()
+            .checked_div(self.num_code_groups)
+            .unwrap_or(0)
+    }
+
+    /// Frames that wait to be decoded.
+    fn pending(&self) -> usize {
+        self.frames() - self.written
+    }
+
+    /// Forget all but the first `kept` frames, those already decoded at the least.
+    fn go_back(&mut self, kept: usize) {
+        debug_assert!(kept >= self.written);
+        self.codes.truncate(kept * self.num_code_groups);
+    }
+
+    /// What the generation does after the frame just taken, at which the talker was `undecided`:
+    /// go on, go back to a frame the listener has not been sent yet, or stop at the limit.
+    ///
+    /// What was sent the listener has heard, so no reading goes back further than that.
+    fn steer(&mut self, watch: &mut Watch, undecided: f32) -> Next {
+        let course = watch.after_frame(undecided);
+        if course == Course::Unsure {
+            match watch.other_start(&self.codes) {
+                OtherStart::Draw => {
+                    self.go_back(1);
+                    return Next::Back(1);
+                }
+                OtherStart::Take(codes) => {
+                    let frames = codes.chunks_exact(self.num_code_groups);
+                    let frames = frames.map(<[u32]>::to_vec).collect();
+                    self.codes = codes;
+                    return Next::Take(frames);
+                }
+                OtherStart::Keep => {}
+            }
+        }
+        if matches!(course, Course::Lost | Course::Endless)
+            && let Some(kept) = watch.go_back(self.written)
+        {
+            log::info!(
+                "{course:?} after {} frames; drawn again from {kept}",
+                self.frames()
+            );
+            self.go_back(kept);
+            return Next::Back(kept);
+        }
+        if course == Course::Endless {
+            Next::Stop
         } else {
-            None
+            Next::Go
         }
     }
 
-    /// Decode whatever is left after the last full chunk.
-    fn flush(&mut self) -> Option<Vec<f32>> {
-        self.decode_pending()
-    }
-
-    fn decode_pending(&mut self) -> Option<Vec<f32>> {
-        if self.num_code_groups == 0 {
-            return None;
-        }
-        let frames = self.codes.len() / self.num_code_groups;
+    /// Decode the next chunk of what waits, a shorter one when less is left.
+    fn chunk(&mut self) -> Option<Vec<f32>> {
+        let frames = self.frames().min(self.written + STREAM_CHUNK_FRAMES);
         if frames <= self.written {
             return None;
         }
@@ -2121,6 +2479,36 @@ impl<'a> ChunkDecoder<'a> {
         self.written = frames;
         Some(pcm)
     }
+}
+
+/// Whether sound that starts `at` seconds into the speech is sent now, `since_first` after the
+/// first was: the first at once, the rest [`SEND_AHEAD_SECONDS`] before a listener who began to
+/// play it then comes to it.
+fn is_due(at: f64, since_first: Option<std::time::Duration>) -> bool {
+    since_first.is_none_or(|elapsed| at <= elapsed.as_secs_f64() + SEND_AHEAD_SECONDS)
+}
+
+/// `pcm` up to its quietest moment, faded out into it: where speech that finds no end is ended,
+/// between two words rather than inside one if it has a pause.
+fn end_at_a_pause(pcm: &[f32], sample_rate: usize) -> Vec<f32> {
+    // The quietest 40 ms; a chunk shorter than that just fades.
+    let window = (sample_rate / 25).clamp(1, pcm.len().max(1));
+    let quietest = pcm
+        .chunks_exact(window)
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let energy = |chunk: &[f32]| chunk.iter().map(|v| v * v).sum::<f32>();
+            energy(a).total_cmp(&energy(b))
+        })
+        .map_or(0, |(at, _)| at);
+    let mut kept = pcm[..((quietest + 1) * window).min(pcm.len())].to_vec();
+    let fade = window.min(kept.len());
+    let start = kept.len() - fade;
+    #[allow(clippy::cast_precision_loss)]
+    for (at, sample) in kept[start..].iter_mut().enumerate() {
+        *sample *= 1. - (at + 1) as f32 / fade as f32;
+    }
+    kept
 }
 
 /// The frames one decode covers, given how many have been written, how many
@@ -2359,7 +2747,7 @@ mod tests {
                         &model.voices,
                         &prepared,
                         &generation,
-                        |_| ControlFlow::Continue(()),
+                        |_, _| Next::Go,
                     )
                     .unwrap();
                     let per_frame = started.elapsed() / u32::try_from(frames.len().max(1)).unwrap();
@@ -2454,7 +2842,7 @@ mod tests {
             &model.voices,
             &prepared,
             &generation,
-            |_| ControlFlow::Continue(()),
+            |_, _| Next::Go,
         )
         .unwrap();
         let codes: Vec<u32> = frames.concat();
@@ -2497,6 +2885,232 @@ mod tests {
         assert!(
             bytes < 32.0 * 1024.0 * 1024.0,
             "{seconds:.0}s is {bytes:.0} bytes, past the 32 MiB cap"
+        );
+    }
+
+    /// Every sound reading fits its limit, and a short text's limit is far under the cap: the
+    /// longest measured ones for their texts, in frames, with the tokens of those.
+    #[test]
+    fn the_frame_limit_lets_long_readings_through() {
+        for (tokens, frames) in [(9, 88), (12, 129), (17, 166), (137, 674), (315, 2022)] {
+            let limit = frame_limit(tokens, false);
+            assert!(
+                frames < limit,
+                "{frames} frames for {tokens} tokens reach {limit}"
+            );
+        }
+        assert!(frame_limit(66, false) < MAX_NEW_TOKENS / 3);
+        assert!(frame_limit(66, true) > frame_limit(66, false));
+    }
+
+    /// The first sound goes out at once, what follows no sooner than it is needed, and all of
+    /// it before the listener comes to it.
+    #[test]
+    fn sound_is_sent_ahead_of_the_listener_but_not_far() {
+        use std::time::Duration;
+        assert!(is_due(0., None));
+        assert!(is_due(4., Some(Duration::ZERO)));
+        assert!(!is_due(6., Some(Duration::ZERO)));
+        for heard in 0..60_u32 {
+            let at = f64::from(heard) + 2.;
+            let elapsed = Duration::from_secs(u64::from(heard));
+            assert!(is_due(at, Some(elapsed)), "{at} s late");
+        }
+    }
+
+    /// A start that is unsure is drawn again before anything is sent, a reading that loses its
+    /// place from what was sent, and one that is sure throughout is left alone.
+    #[test]
+    fn a_reading_that_loses_its_place_is_drawn_again() {
+        let sound = |frame: usize| if frame.is_multiple_of(5) { 2.4 } else { 0.6 };
+        let mut watch = Watch::new(Some(400));
+        for frame in 0..399 {
+            assert_eq!(watch.after_frame(sound(frame)), Course::Fine, "{frame}");
+        }
+        assert_eq!(watch.after_frame(0.), Course::Endless);
+
+        let mut watch = Watch::new(Some(400));
+        let course = (0..STREAM_CHUNK_FRAMES)
+            .map(|_| watch.after_frame(2.))
+            .last();
+        assert_eq!(course, Some(Course::Unsure));
+
+        let mut watch = Watch::new(Some(400));
+        for frame in 0..150 {
+            assert_eq!(watch.after_frame(sound(frame)), Course::Fine);
+        }
+        let lost = (0..LOST_FRAMES).any(|_| watch.after_frame(2.2) == Course::Lost);
+        assert!(lost, "not found after {LOST_FRAMES} frames");
+        let sound = watch.sound();
+        assert!((130..=150).contains(&sound), "lost from {sound}");
+        assert_eq!(watch.go_back(100), Some(100));
+        // What was undecided before doesn't count against the new draw.
+        assert_eq!(watch.sound(), 100);
+        assert_eq!(watch.after_frame(2.2), Course::Fine);
+    }
+
+    /// A warm-up's talker may be all zeros, which is as undecided as can be. It still runs as far
+    /// as the warm-up asks for, or the decoder and the longer caches would stay cold.
+    #[test]
+    fn a_warm_up_is_not_watched() {
+        let mut watch = Watch::new(None);
+        for _ in 0..MAX_NEW_TOKENS {
+            assert_eq!(watch.after_frame(7.6), Course::Fine);
+        }
+    }
+
+    /// Of starts that are all unsure the surest is taken, whichever it was.
+    #[test]
+    fn the_surest_of_unsure_starts_is_taken() {
+        for surest in 0..=OTHER_STARTS {
+            let mut watch = Watch::new(Some(400));
+            for start in 0..=OTHER_STARTS {
+                let figure = if start == surest { 2. } else { 2.5 };
+                let from = watch.undecided.len();
+                let course = (from..STREAM_CHUNK_FRAMES)
+                    .map(|_| watch.after_frame(figure))
+                    .last();
+                assert_eq!(course, Some(Course::Unsure));
+                let codes = vec![u32::try_from(start).unwrap(); STREAM_CHUNK_FRAMES];
+                let next = watch.other_start(&codes);
+                if start < OTHER_STARTS {
+                    assert_eq!(next, OtherStart::Draw);
+                } else if surest == start {
+                    assert_eq!(next, OtherStart::Keep);
+                } else {
+                    let first = u32::try_from(surest).unwrap();
+                    assert_eq!(next, OtherStart::Take(vec![first; STREAM_CHUNK_FRAMES]));
+                }
+            }
+            assert_eq!(watch.undecided.len(), STREAM_CHUNK_FRAMES);
+            assert_eq!(watch.after_frame(1.), Course::Fine);
+        }
+    }
+
+    /// A long text lost near its end keeps what is sound, but for the frames the loss began in,
+    /// and more of them go with each try.
+    #[test]
+    fn a_long_reading_is_drawn_again_from_near_the_loss() {
+        let mut watch = Watch::new(Some(3240));
+        let mut lose_at = |lost: usize, sent: usize| {
+            while watch.undecided.len() < lost {
+                assert_eq!(watch.after_frame(0.7), Course::Fine);
+            }
+            while watch.after_frame(3.) != Course::Lost {}
+            let from = watch.sound();
+            (from, watch.go_back(sent).unwrap())
+        };
+        let (from, kept) = lose_at(1700, 300);
+        assert!((1660..=1700).contains(&from), "lost from {from}");
+        assert_eq!(kept, from - BACK_FRAMES);
+        let (from, kept) = lose_at(1700, 300);
+        assert_eq!(kept, from - 2 * BACK_FRAMES);
+        // Never into what the listener has.
+        assert_eq!(lose_at(1700, 1500).1, 1500);
+    }
+
+    /// What waits is spoken when the cap cuts a long text off, but not what a short one goes on
+    /// with past its limit, nor what comes after the talker was lost.
+    #[test]
+    fn an_endless_reading_keeps_what_is_sound() {
+        let read = |limit: usize, frames: usize, lost: usize| {
+            let mut watch = Watch::new(Some(limit));
+            for frame in 0..frames {
+                watch.after_frame(if frame < lost { 0.7 } else { 3. });
+            }
+            watch.sound()
+        };
+        assert_eq!(read(3240, MAX_NEW_TOKENS, usize::MAX), MAX_NEW_TOKENS);
+        assert_eq!(read(184, 184, usize::MAX), 92);
+        assert!((960..=1000).contains(&read(3240, MAX_NEW_TOKENS, 1000)));
+        assert!((30..=60).contains(&read(184, 184, 60)));
+    }
+
+    /// The tries are few, and none is spent on a reading that is mostly out.
+    #[test]
+    fn a_reading_is_not_drawn_again_forever() {
+        let mut watch = Watch::new(Some(400));
+        assert_eq!(watch.go_back(201), None);
+        assert_eq!(
+            (0..100).filter_map(|_| watch.go_back(50)).count(),
+            SECOND_TRIES
+        );
+    }
+
+    /// Speech without an end is ended in its next pause, without a click.
+    #[test]
+    fn an_endless_reading_ends_at_a_pause() {
+        let rate = 24_000;
+        // Loud, but for a pause from 0.8 to 0.9 s.
+        let pcm: Vec<f32> = (0..2 * rate)
+            .map(|at| {
+                if (19_200..21_600).contains(&at) {
+                    0.001
+                } else {
+                    0.5
+                }
+            })
+            .collect();
+        let ended = end_at_a_pause(&pcm, rate);
+        assert!((19_200..=21_600).contains(&ended.len()), "{}", ended.len());
+        assert_eq!(ended.last(), Some(&0.));
+        assert_eq!(end_at_a_pause(&[0.5; 10], rate).len(), 10);
+        assert_eq!(end_at_a_pause(&[], rate), [0_f32; 0]);
+    }
+
+    /// A request's own instructions win, and the default reaches only a checkpoint that
+    /// follows instructions.
+    #[test]
+    fn a_requests_own_tone_wins() {
+        assert_eq!(tone(Some("Whisper."), true), Some("Whisper."));
+        assert_eq!(tone(None, true), Some(DEFAULT_TONE));
+        assert_eq!(tone(None, false), None);
+        assert_eq!(tone(Some("Whisper."), false), Some("Whisper."));
+    }
+
+    /// The request's own instructions, then the option, then the default. The first two are asked
+    /// for, and get the longer frame limit.
+    #[test]
+    fn a_request_comes_before_the_speaking_style() {
+        let (own, style) = (Some("Whisper."), Some("Slowly and warmly."));
+        assert_eq!(asked(own, style, true), own);
+        assert_eq!(asked(None, style, true), style);
+        assert_eq!(asked(own, Some(DEFAULT_TONE), true), own);
+        assert_eq!(asked(own, style, false), own);
+        for unset in [None, Some(DEFAULT_TONE)] {
+            assert_eq!(asked(None, unset, true), None);
+            assert_eq!(tone(asked(None, unset, true), true), Some(DEFAULT_TONE));
+        }
+    }
+
+    /// Only the 1.7B CustomVoice checkpoint reads the option: the 0.6B ones ignore instructions,
+    /// a description says how its voice speaks, and a clone speaks as its recording does.
+    #[test]
+    fn the_other_models_ignore_the_speaking_style() {
+        let style = Some("Slowly and warmly.");
+        let spoken = |kind: Kind, ignores_instructions| {
+            let follows = kind.takes_a_tone(ignores_instructions);
+            tone(asked(None, style, follows), follows)
+        };
+        assert_eq!(spoken(Kind::CustomVoice, false), style);
+        assert_eq!(spoken(Kind::CustomVoice, true), None);
+        for kind in [Kind::VoiceDesign, Kind::Base] {
+            assert_eq!(spoken(kind, false), None);
+            assert_eq!(spoken(kind, true), None);
+        }
+    }
+
+    /// The daemon sends the manifest's default while the user has set nothing, so it has to be
+    /// the text that counts as nothing asked for. No `choices`, which would make it a dropdown.
+    #[test]
+    fn the_default_tone_is_what_the_manifest_declares() {
+        let manifest = include_str!("../backend.toml");
+        let field = |key| crate::manifest_probe::option_field(manifest, voices::STYLE_OPTION, key);
+        assert_eq!(field("default"), Some(DEFAULT_TONE));
+        assert_eq!(field("type"), Some("string"));
+        assert_eq!(
+            crate::manifest_probe::declared_choices(manifest, voices::STYLE_OPTION),
+            None
         );
     }
 
@@ -2627,12 +3241,15 @@ mod tests {
         let mut timings = Vec::new();
         for frame in codes.chunks_exact(groups) {
             let started = std::time::Instant::now();
-            if let Some(pcm) = decoder.push(frame) {
+            decoder.push(frame);
+            if decoder.pending() == STREAM_CHUNK_FRAMES
+                && let Some(pcm) = decoder.chunk()
+            {
                 timings.push(started.elapsed());
                 streamed.extend(pcm);
             }
         }
-        if let Some(pcm) = decoder.flush() {
+        while let Some(pcm) = decoder.chunk() {
             streamed.extend(pcm);
         }
         assert_eq!(streamed.len(), whole.len());
@@ -2729,22 +3346,22 @@ mod tests {
         assert!(step > 0.0 && step <= high - low, "unusable step {step}");
     }
 
-    /// The setting a request arrives without is the one the checkpoint ships,
-    /// so the range has to reach it — otherwise the slider cannot express
+    /// The setting a request arrives without is the default, so the range has to
+    /// reach it — otherwise the slider cannot express
     /// "leave it alone" and every position on it is a change.
     #[test]
-    fn the_shipped_temperature_is_inside_the_range() {
-        let shipped = match GenerationConfig::default().sampling {
+    fn the_default_temperature_is_inside_the_range() {
+        let default = match GenerationConfig::default().sampling {
             Sampling::TopKThenTopP { temperature, .. } | Sampling::TopP { temperature, .. } => {
                 temperature
             }
             Sampling::ArgMax => panic!("the checkpoints sample; they do not take the argmax"),
         };
-        assert_eq!(temperature_option(Some("0.9")), Some(shipped));
+        assert_eq!(temperature_option(Some("0.7")), Some(default));
         let (low, high) = TEMPERATURE_RANGE;
-        assert!((low..=high).contains(&shipped), "{shipped} is out of range");
+        assert!((low..=high).contains(&default), "{default} is out of range");
         // And the manifest says so too: the slider rests on its `default`, so
-        // that number and the one the checkpoints ship have to be the same or
+        // that number and the default here have to be the same or
         // the settings sheet shows a temperature the model is not using.
         let manifest = include_str!("../backend.toml");
         let declared: f32 =
@@ -2752,18 +3369,17 @@ mod tests {
                 .expect("a slider declares the value it rests on")
                 .parse()
                 .expect("the default is a number");
-        // Both are meant to be the one number 0.9, so the tolerance is only
+        // Both are meant to be the one number 0.7, so the tolerance is only
         // here to keep the lint quiet about comparing floats at all: what this
         // guards is the two drifting apart, not their last bit.
         assert!(
-            (declared - shipped).abs() < f32::EPSILON,
-            "the manifest's default ({declared}) and the checkpoint's temperature ({shipped}) disagree"
+            (declared - default).abs() < f32::EPSILON,
+            "the manifest's default ({declared}) and this crate's ({default}) disagree"
         );
     }
 
-    /// An unset option leaves the checkpoint's own temperature in place. It is
-    /// the difference between a setting and a default, and the reason the
-    /// manifest declares no `default` of its own.
+    /// An unset option leaves the default temperature in place. It is
+    /// the difference between a setting and a default.
     #[test]
     fn an_unset_temperature_overrides_nothing() {
         assert_eq!(temperature_option(None), None);
@@ -2811,13 +3427,13 @@ mod tests {
     #[test]
     fn a_temperature_moves_the_talker_and_not_the_code_predictor() {
         let default = GenerationConfig::default();
-        let moved = default.sampling.clone().with_temperature(0.7);
+        let moved = default.sampling.clone().with_temperature(1.1);
         assert_eq!(
             moved,
             Sampling::TopKThenTopP {
                 k: 50,
                 p: 1.0,
-                temperature: 0.7
+                temperature: 1.1
             }
         );
         assert_eq!(
@@ -2888,7 +3504,9 @@ mod tests {
             .expect("the manifest caps its input");
         let description = voices::DESIGNS
             .iter()
-            .map(|&(_, _, d)| tokens(&prompt::instruct_text(d)))
+            .map(|&(_, _, description)| description)
+            .chain([DEFAULT_TONE])
+            .map(|instruct| tokens(&prompt::instruct_text(instruct)))
             .max()
             .expect("designs");
         let scripts = [
@@ -2935,7 +3553,9 @@ mod tests {
             let descriptions = voices::DESIGNS
                 .iter()
                 .map(|&(id, _, description)| (id, tokens(&prompt::instruct_text(description))));
-            for (id, description) in descriptions.chain([("a speaker", 0)]) {
+            let toned = tokens(&prompt::instruct_text(DEFAULT_TONE));
+            let speakers = [("a speaker", 0), ("a speaker in the default tone", toned)];
+            for (id, description) in descriptions.chain(speakers) {
                 let positions = description + tokens(text) + 10;
                 assert_eq!(
                     positions.next_power_of_two(),
